@@ -200,37 +200,11 @@ def get_table_schema(table: str, conn: Optional[sqlite3.Connection] = None) -> s
 
 
 def get_relevant_schema(question: str, db_path: Path | str = DB_PATH) -> str:
-    """根据问题关键词，挑选相关的表；匹配不到时返回全部表结构。
+    """兼容旧调用：返回 Schema Linking 生成的精简 schema 上下文。"""
+    from .schema_linking import link_question_to_schema
 
-    关键词表可根据业务扩展。对于当前 4 张表的示例数据，通常直接返回全部。
-    """
-    tables = list_tables(db_path)
-    # 关键词 -> 相关表 映射（用于大库场景下的粗粒度检索）
-    keyword_map = {
-        "订单": ["orders", "order_items"],
-        "销售": ["orders", "order_items", "products"],
-        "客户": ["customers"],
-        "产品": ["products"],
-        "商品": ["products"],
-        "品类": ["products"],
-        "城市": ["customers"],
-    }
-    matched = []
-    for kw, tbls in keyword_map.items():
-        if kw in question:
-            matched.extend(tbls)
-    relevant = list(dict.fromkeys(matched))  # 去重保序
-
-    # 若关键词没有命中任何表，或命中了过多，直接返回全部表结构
-    if not relevant:
-        relevant = tables
-
-    conn = get_connection(db_path)
-    try:
-        parts = [get_table_schema(t, conn) for t in relevant if t in tables]
-    finally:
-        conn.close()
-    return "\n\n".join(parts)
+    _, _, schema = link_question_to_schema(question, db_path)
+    return schema
 
 
 def _json_compat(d: dict) -> str:

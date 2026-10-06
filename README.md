@@ -7,7 +7,7 @@
 ## 核心工作流
 
 ~~~
-用户问题 → 意图识别 → Schema 检索 → 问题分类与分析计划
+用户问题 → 意图识别 → Schema Linking → 问题分类与分析计划
                                           ↓
                               计划第一步 → SQL Reviewer → 执行 → Result Validator
                               ↑                         │
@@ -36,6 +36,7 @@ SQL 审查分三层：
 ## 特性
 
 - ✅ 默认 GLM 主模型、DeepSeek 运行时故障切换；仅配置一方 Key 时仍可运行
+- ✅ Schema Linking：自动构建 Catalog，链接表、字段、枚举值、业务指标和外键 JOIN 路径
 - ✅ 完整的 Agent workflow（不是把 prompt 一次性丢给 LLM）
 - ✅ 查询前分析规划：先分类、确定指标口径和拆解路径，再执行第一条 SQL
 - ✅ 自主归因分析：从核心指标出发，自动拆指标、提出下一问题并继续查询
@@ -49,6 +50,24 @@ SQL 审查分三层：
 - ✅ 自动选择图表类型（柱状 / 折线 / 饼图 / 散点），带启发式兜底
 - ✅ 内置 SQLite 电商示例数据，开箱即用
 - ✅ Streamlit 交互界面 + 命令行两种用法
+
+## Schema Linking
+
+数据库首次接入时，系统从 SQLite 元数据确定性读取表、字段、类型、主键和外键，并对文本字段做有上限的低基数值采样。Catalog 会写入数据库旁的 `*.schema_catalog.json`；数据库结构或数据文件发生变化后自动重建，也可手动执行：
+
+~~~bash
+python -m src.schema_linking --db data/ecommerce.db --rebuild
+~~~
+
+在线查询阶段会把自然语言链接为结构化结果：
+
+- 表与字段：字段名、描述和同义词混合匹配
+- 字段值：例如“上海”链接到 `customers.city = '上海'`
+- 业务指标：例如“客单价”链接到统一公式和默认订单状态口径
+- JOIN 路径：根据真实外键图补齐中间表和关联键
+- 安全回退：没有高置信度链接时返回全部可用表，避免因召回遗漏导致 SQL 无法生成
+
+每次 Analyzer 产生新的下钻问题后都会重新执行 Linking，并保留 `schema_link_history` 供审计。邮箱、手机号、地址等疑似敏感字段不会采样原始值。当前演示库使用内置中文业务词典；接入新业务库时可在 `src/schema_linking.py` 扩展表/字段同义词和指标定义。
 
 ## Evaluation
 
@@ -167,6 +186,7 @@ data_analyst_agent/
     ├── prompts.py      # 各节点提示词
     ├── analysis_workflow.py # 自主分析循环、证据快照与防重复逻辑
     ├── result_validator.py  # 查询结果确定性合理性检查
+    ├── schema_linking.py    # Catalog、字段/值链接、业务指标与外键路径补全
     ├── db.py           # SQLite + 示例数据 + schema 内省
     ├── graph.py        # LangGraph 工作流
     └── viz.py          # 图表生成
@@ -176,4 +196,5 @@ data_analyst_agent/
 
 1. 把数据导入 SQLite（或直接替换 `src/db.py` 里的建表 / 灌数逻辑）。
 2. 修改 `.env` 里的 `DB_PATH` 指向你的数据库。
-3. 在 `src/db.py` 的 `get_relevant_schema` 里补充「关键词 → 表」映射即可。
+3. 执行 `python -m src.schema_linking --db 你的数据库路径 --rebuild` 构建 Catalog。
+4. 在 `src/schema_linking.py` 中补充业务表/字段同义词与指标定义；未知表仍可通过元数据、字段名、字段值和外键自动参与 Linking。

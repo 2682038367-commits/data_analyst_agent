@@ -296,8 +296,16 @@ class AnalysisWorkflowTests(unittest.TestCase):
 
         with (
             patch.object(graph, "_get_llm", return_value=FakeLLM()),
-            patch.object(graph, "get_relevant_schema", return_value="orders(order_id, channel)"),
-            patch.object(graph, "list_tables", return_value=["orders"]),
+            patch.object(
+                graph,
+                "link_question_to_schema",
+                side_effect=lambda *args, **kwargs: (
+                    {"tables": []},
+                    {"tables": ["orders"], "columns": [], "value_links": [],
+                     "metric_links": [], "join_paths": []},
+                    "orders(order_id, channel)",
+                ),
+            ),
             patch.object(graph, "get_connection", side_effect=connection),
         ):
             state = dict(default_state("为什么 2024 年 GMV 变化？"))
@@ -382,9 +390,16 @@ class AnalysisWorkflowTests(unittest.TestCase):
 
         with (
             patch.object(graph, "_get_llm", return_value=FakeLLM()),
-            patch.object(graph, "get_relevant_schema",
-                         return_value="orders(order_id, channel, status)"),
-            patch.object(graph, "list_tables", return_value=["orders"]),
+            patch.object(
+                graph,
+                "link_question_to_schema",
+                side_effect=lambda *args, **kwargs: (
+                    {"tables": []},
+                    {"tables": ["orders"], "columns": [], "value_links": [],
+                     "metric_links": [], "join_paths": []},
+                    "orders(order_id, channel, status)",
+                ),
+            ),
             patch.object(graph, "get_connection", side_effect=connection),
         ):
             state = dict(default_state("为什么 GMV 下滑？"))

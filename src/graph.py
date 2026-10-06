@@ -48,8 +48,9 @@ from .analysis_workflow import (
     normalize_initial_plan,
     snapshot_evidence,
 )
-from .db import get_connection, get_relevant_schema, list_tables
+from .db import get_connection
 from .result_validator import format_validation_feedback, validate_result
+from .schema_linking import link_question_to_schema
 from .state import AgentState, default_state
 from .viz import parse_chart_spec
 
@@ -197,11 +198,16 @@ def direct_answer(state: AgentState) -> Dict[str, Any]:
 
 
 def retrieve_schema(state: AgentState) -> Dict[str, Any]:
-    """节点 2：schema 检索。"""
-    schema_question = "" if needs_broad_schema(state["question"]) else state["question"]
-    schema = get_relevant_schema(schema_question)
-    tables = list_tables()
-    return {"schema": schema, "tables": tables}
+    """节点 2：构建 Catalog，并把用户问题链接到相关 schema 子图。"""
+    _, links, schema = link_question_to_schema(
+        state["question"], expand_neighbors=needs_broad_schema(state["question"])
+    )
+    return {
+        "schema_links": links,
+        "schema_link_history": [links],
+        "schema": schema,
+        "tables": links["tables"],
+    }
 
 
 def create_analysis_plan(state: AgentState) -> Dict[str, Any]:
@@ -468,8 +474,16 @@ def plan_analysis(state: AgentState) -> Dict[str, Any]:
         "analysis_trace": trace,
     }
     if plan["needs_followup"]:
+        link_question = f"{state['question']}\n{plan['followup_question']}"
+        _, schema_links, linked_schema = link_question_to_schema(link_question)
+        schema_history = list(state.get("schema_link_history") or [])
+        schema_history.append(schema_links)
         updates.update({
             "followup_question": plan["followup_question"],
+            "schema": linked_schema,
+            "tables": schema_links["tables"],
+            "schema_links": schema_links,
+            "schema_link_history": schema_history,
             "analysis_depth": depth + 1,
             "retry_count": 0,
             "feedback": None,

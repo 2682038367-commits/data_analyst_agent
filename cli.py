@@ -13,6 +13,19 @@ def main() -> None:
     result, steps = run_agent(question)
 
     print("流程:", " -> ".join(steps))
+    links = result.get("schema_links") or {}
+    if links:
+        print("\nSchema Linking:")
+        print("  表:", ", ".join(links.get("tables") or []))
+        if links.get("columns"):
+            print("  字段:", ", ".join(item["name"] for item in links["columns"]))
+        for item in links.get("value_links") or []:
+            print(f"  值: {item['mention']} -> {item['column']}")
+        for item in links.get("join_paths") or []:
+            print(
+                f"  JOIN: {item['from_table']}.{item['from_column']} = "
+                f"{item['to_table']}.{item['to_column']}"
+            )
     plan = result.get("initial_plan") or {}
     if plan:
         print("\n问题类型:", plan.get("question_type"))

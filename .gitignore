@@ -14,6 +14,8 @@ DEEPSEEK_API_KEY=*
 data/*.db
 data/*.sqlite
 data/*.sqlite3
+data/*.schema_catalog.json
+data/*.schema_catalog.json.tmp
 
 # Evaluation 运行产物
 evals/results/*.jsonl

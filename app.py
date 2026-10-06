@@ -38,6 +38,32 @@ def render_result(result: Dict[str, Any], steps: List[str]) -> None:
                 )
                 st.markdown(f"- 第 {attempt.get('retry', 0) + 1} 次结果：{messages}")
 
+    schema_links = result.get("schema_links") or {}
+    if schema_links:
+        with st.expander("🔗 Schema Linking", expanded=False):
+            st.markdown("**关联表：** " + ", ".join(schema_links.get("tables") or []))
+            columns = schema_links.get("columns") or []
+            if columns:
+                st.markdown("**命中字段：**")
+                for column in columns:
+                    st.markdown(
+                        f"- `{column.get('name')}` · {column.get('reason', '')}"
+                    )
+            for value in schema_links.get("value_links") or []:
+                st.markdown(
+                    f"- 值链接：`{value.get('mention')}` → "
+                    f"`{value.get('column')}`"
+                )
+            for join in schema_links.get("join_paths") or []:
+                st.markdown(
+                    f"- JOIN：`{join.get('from_table')}.{join.get('from_column')}` = "
+                    f"`{join.get('to_table')}.{join.get('to_column')}`"
+                )
+            for metric in schema_links.get("metric_links") or []:
+                st.markdown(
+                    f"- 指标：**{metric.get('name')}** = `{metric.get('formula')}`"
+                )
+
     initial_plan = result.get("initial_plan") or {}
     if initial_plan:
         labels = {
@@ -160,7 +186,7 @@ with st.sidebar:
 # 主界面
 # ---------------------------------------------------------------------------
 st.title("🛢️ LangGraph SQL Agent")
-st.caption("用自然语言查询数据库，自动完成 意图识别 → Schema 检索 → 问题分类与分析规划 → SQL 审查与执行 → 结果质检 → 按证据下钻 → 总结")
+st.caption("用自然语言查询数据库，自动完成 意图识别 → Schema Linking → 问题分类与分析规划 → SQL 审查与执行 → 结果质检 → 按证据下钻 → 总结")
 
 if "messages" not in st.session_state:
     st.session_state.messages = []

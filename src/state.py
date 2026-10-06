@@ -17,6 +17,8 @@ class AgentState(TypedDict, total=False):
     # schema 检索
     schema: str
     tables: List[str]
+    schema_links: Optional[Dict[str, Any]]
+    schema_link_history: List[Dict[str, Any]]
     # 查询前分析计划及各步骤执行状态
     initial_plan: Optional[Dict[str, Any]]
     plan_steps: List[Dict[str, Any]]
@@ -54,6 +56,8 @@ def default_state(question: str = "") -> AgentState:
         intent="",
         schema="",
         tables=[],
+        schema_links=None,
+        schema_link_history=[],
         initial_plan=None,
         plan_steps=[],
         sql_query="",
