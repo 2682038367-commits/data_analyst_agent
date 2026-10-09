@@ -1,0 +1,61 @@
+# Example only; bind to a game database via DB_PATH and SEMANTIC_CONFIG_PATH.
+tables:
+  users:
+    description: 游戏玩家
+    aliases: [玩家, 用户]
+  activity:
+    description: 每日活跃记录
+    aliases: [活跃, 登录]
+  payments:
+    description: 付费事件
+    aliases: [充值, 支付]
+fields:
+  users.user_id:
+    aliases: [玩家ID]
+  activity.days_since_signup:
+    aliases: [注册后天数]
+  payments.amount:
+    aliases: [充值金额]
+business_rules:
+  valid_payment:
+    aliases: [有效付费]
+    description: 排除测试支付
+    filters:
+      - {column: payments.is_test, operator: '=', value: 0}
+metrics:
+  d1_retention:
+    aliases: [次日留存, D1留存]
+    description: 新增玩家在注册后第 1 天再次活跃的比例
+    formula:
+      type: aggregation
+      expression: COUNT(DISTINCT CASE WHEN activity.days_since_signup = 1 THEN activity.user_id END) * 1.0 / NULLIF(COUNT(DISTINCT users.user_id), 0)
+    grain: user
+    required_columns: [activity.days_since_signup]
+  payment_revenue:
+    aliases: [充值收入]
+    description: 有效付费金额
+    formula:
+      type: aggregation
+      expression: SUM(payments.amount)
+    grain: payment
+    rules: [valid_payment]
+  paying_user_count:
+    aliases: [付费玩家数]
+    description: 有效付费的去重玩家数
+    formula:
+      type: aggregation
+      expression: COUNT(DISTINCT payments.user_id)
+    grain: user
+    rules: [valid_payment]
+  arppu:
+    aliases: [ARPPU, 付费用户平均收入]
+    description: 有效付费金额除以付费玩家数
+    formula:
+      type: derived
+      numerator: payment_revenue
+      denominator: paying_user_count
+    grain: user
+dimensions:
+  platform:
+    field: users.platform
+    aliases: [平台, 设备平台]

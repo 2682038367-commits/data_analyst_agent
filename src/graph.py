@@ -1,13 +1,8 @@
-"""LangGraph SQL Agent 的核心工作流。
+"""Policy-driven LangGraph SQL agent with a fast path for simple metrics.
 
-流程：
-    用户问题 → 问题分类与初始计划 → 核心 SQL → SQL Reviewer → 执行 → Result Validator
-        → Analyzer 判断证据是否充足并比较候选下钻方向
-        →（需要深挖）选择下一问题 → SQL Reviewer → 执行 → Result Validator
-        →（证据充足或达到上限）多轮证据归因 → 可视化 → 回答
-
-每一轮 SQL 都经过安全、编译、语义和结果合理性检查；后续查询失败时，
-保留已成功获得的证据并降级总结。
+The planner controls optional schema search, metric lookup, semantic review,
+result validation, drill-down, numeric profiling, and visualization. Every SQL
+execution still passes deterministic read-only and compilation checks.
 """
 
 import json
@@ -43,14 +38,18 @@ from .analysis_workflow import (
     complete_plan_step,
     format_evidence,
     needs_broad_schema,
-    next_plan_step,
     choose_drilldown,
+    evidence_sufficiency,
     normalize_initial_plan,
     snapshot_evidence,
 )
 from .db import get_connection
-from .result_validator import format_validation_feedback, validate_result
-from .schema_linking import link_question_to_schema
+from .result_validator import format_validation_feedback, validate_result, validate_strict_result
+from .sql_risk import score_sql_risk
+from .python_tools import check_python_prerequisites, run_python_task
+from .workflow_planner import normalize_workflow_plan
+from .schema_linking import link_question_to_schema, resolve_question_semantics
+from .semantic.resolver import render_semantic_context
 from .state import AgentState, default_state
 from .viz import parse_chart_spec
 
@@ -171,19 +170,82 @@ def compile_check(sql: str) -> Tuple[bool, str]:
 # 节点
 # ---------------------------------------------------------------------------
 
-def classify_intent(state: AgentState) -> Dict[str, Any]:
-    """节点 1：意图识别。"""
+def plan_workflow(state: AgentState) -> Dict[str, Any]:
+    """One LLM call decides which nodes are allowed to run."""
     llm = _get_llm()
     resp = llm.invoke([
-        SystemMessage(content=prompts.INTENT_SYSTEM),
+        SystemMessage(content=prompts.WORKFLOW_PLAN_SYSTEM),
         HumanMessage(content=state["question"]),
     ])
-    text = resp.content.strip() if isinstance(resp.content, str) else ""
-    intent = "database"  # 默认走数据库流程
-    data = _parse_json_object(text)
-    if isinstance(data, dict) and data.get("intent") in ("database", "other"):
-        intent = data["intent"]
-    return {"intent": intent}
+    raw = _parse_json_object(resp.content if isinstance(resp.content, str) else str(resp.content))
+    plan = normalize_workflow_plan(raw, question=state["question"], max_depth=MAX_ANALYSIS_DEPTH)
+    return {
+        "workflow_plan": plan,
+        "task_type": plan["task_type"],
+        "complexity": plan["complexity"],
+        "max_tool_calls": plan["max_tool_calls"],
+        "intent": "other" if plan["task_type"] == "other" else "database",
+    }
+
+
+def check_tool_inputs(state: AgentState) -> Dict[str, Any]:
+    """Route only supported statistical tasks to SQL; inspect metadata, not data."""
+    task = state["workflow_plan"]["python_task"]
+    conn = get_connection()
+    try:
+        names = [row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+        )]
+        columns = {}
+        for name in names:
+            quoted = name.replace('"', '""')
+            columns[name] = {row[1] for row in conn.execute(f'PRAGMA table_info("{quoted}")')}
+    finally:
+        conn.close()
+    check = check_python_prerequisites(task, columns)
+    updates = {"tool_check": check}
+    if not check["ok"]:
+        updates["python_insights"] = {"status": "unsupported", "task": task,
+                                      "reason": check["reason"]}
+    return updates
+
+
+def answer_python_unavailable(state: AgentState) -> Dict[str, Any]:
+    """Never ask an LLM to invent a statistical result from missing inputs."""
+    result = state.get("python_insights") or {}
+    answer = f"无法完成统计检验：{result.get('reason', '缺少所需数据')}。"
+    return {"analysis": answer, "answer": answer}
+
+def compact_schema() -> str:
+    """Read small DDL metadata for the fast path, without catalog linking/search."""
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type='table' "
+            "AND name NOT LIKE 'sqlite_%' ORDER BY name"
+        ).fetchall()
+        return "\n".join(str(row[1]) for row in rows if row[1])
+    finally:
+        conn.close()
+
+
+def _semantic_for_state(state: AgentState) -> tuple[Dict[str, Any], str]:
+    links = (state.get("schema_links") or {}).get("semantic_links")
+    if links is None:
+        links = state.get("semantic_links")
+    if links is None:
+        links = resolve_question_semantics(active_question(state))
+    return links, render_semantic_context(links)
+
+
+def lookup_metric(state: AgentState) -> Dict[str, Any]:
+    """Expose governed metrics already resolved from the active semantic config."""
+    links, context = _semantic_for_state(state)
+    return {
+        "schema": state.get("schema") or compact_schema(),
+        "semantic_links": links,
+        "semantic_context": context,
+    }
 
 
 def direct_answer(state: AgentState) -> Dict[str, Any]:
@@ -204,6 +266,8 @@ def retrieve_schema(state: AgentState) -> Dict[str, Any]:
     )
     return {
         "schema_links": links,
+        "semantic_links": links.get("semantic_links"),
+        "semantic_context": render_semantic_context(links.get("semantic_links") or {}),
         "schema_link_history": [links],
         "schema": schema,
         "tables": links["tables"],
@@ -216,7 +280,7 @@ def create_analysis_plan(state: AgentState) -> Dict[str, Any]:
         today=datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat(),
         question=state["question"],
         schema=state.get("schema", ""),
-        max_steps=MAX_ANALYSIS_DEPTH + 1,
+        max_steps=1,
     )
     llm = _get_llm()
     resp = llm.invoke([
@@ -227,7 +291,7 @@ def create_analysis_plan(state: AgentState) -> Dict[str, Any]:
     plan = normalize_initial_plan(
         _parse_json_object(text),
         question=state["question"],
-        max_followups=MAX_ANALYSIS_DEPTH,
+        max_followups=0,
         schema=state.get("schema", ""),
     )
     return {
@@ -246,10 +310,15 @@ def generate_sql(state: AgentState) -> Dict[str, Any]:
             f"{state['feedback']}\n\n"
         )
     current_question = active_question(state)
+    semantic_links, semantic_context = _semantic_for_state(state)
     prompt = prompts.GENERATE_SQL_TEMPLATE.format(
-        schema=state.get("schema", ""),
+        schema=state.get("schema") or compact_schema(),
+        semantic_context=semantic_context,
         original_question=state["question"],
         initial_plan=json.dumps(state.get("initial_plan") or {}, ensure_ascii=False),
+        python_task_context=prompts.PYTHON_SQL_CONTRACTS.get(
+            (state.get("workflow_plan") or {}).get("python_task"), "无"
+        ),
         question=current_question,
         analysis_context=format_evidence(state.get("analysis_evidence") or []),
         error_feedback=feedback,
@@ -260,8 +329,25 @@ def generate_sql(state: AgentState) -> Dict[str, Any]:
         HumanMessage(content=prompt),
     ])
     sql = _extract_sql(resp.content if isinstance(resp.content, str) else str(resp.content))
-    return {"sql_query": sql, "feedback": None}
+    return {
+        "sql_query": sql, "feedback": None,
+        "semantic_links": semantic_links, "semantic_context": semantic_context,
+        "tool_calls_used": state.get("tool_calls_used", 0) + 1,
+    }
 
+
+def assess_sql_risk(state: AgentState) -> Dict[str, Any]:
+    """Score every generated SQL before deciding whether LLM review is worth its cost."""
+    report = score_sql_risk(
+        state.get("sql_query", ""), active_question(state),
+        task_type=(state.get("workflow_plan") or {}).get("task_type", ""),
+    )
+    history = list(state.get("sql_risk_history") or [])
+    history.append({
+        "sql": state.get("sql_query", ""), "question": active_question(state),
+        "analysis_depth": state.get("analysis_depth", 0), **report,
+    })
+    return {"sql_risk": report, "sql_risk_history": history}
 
 def review_sql(state: AgentState) -> Dict[str, Any]:
     """节点 4：SQL 审查 = 安全校验 + 编译校验 + 语义审查。"""
@@ -280,7 +366,11 @@ def review_sql(state: AgentState) -> Dict[str, Any]:
         return {"review_issues": [msg], "feedback": msg}
 
     # 3. 语义审查（LLM）：COUNT/DISTINCT、JOIN 膨胀、聚合粒度、时间窗口等
-    issues = _llm_review_sql(current_question, state.get("schema", ""), sql)
+    _, semantic_context = _semantic_for_state(state)
+    issues = _llm_review_sql(
+        current_question, state.get("schema") or compact_schema(), sql,
+        semantic_context=semantic_context,
+    )
     if issues:
         feedback = "SQL 语义审查发现问题，请针对性修复：\n" + "\n".join(f"- {i}" for i in issues)
         return {"review_issues": issues, "feedback": feedback}
@@ -288,9 +378,9 @@ def review_sql(state: AgentState) -> Dict[str, Any]:
     return {"review_issues": [], "feedback": None}
 
 
-def _llm_review_sql(question: str, schema: str, sql: str) -> List[str]:
+def _llm_review_sql(question: str, schema: str, sql: str, *, semantic_context: str = "") -> List[str]:
     """LLM 语义审查，返回问题列表；解析失败则放行（fail-open）。"""
-    prompt = prompts.REVIEW_TEMPLATE.format(question=question, schema=schema, sql=sql)
+    prompt = prompts.REVIEW_TEMPLATE.format(question=question, schema=schema, sql=sql, semantic_context=semantic_context)
     llm = _get_llm()
     resp = llm.invoke([
         SystemMessage(content=prompts.REVIEW_SYSTEM),
@@ -308,19 +398,25 @@ def _llm_review_sql(question: str, schema: str, sql: str) -> List[str]:
 def execute_sql(state: AgentState) -> Dict[str, Any]:
     """节点 5：执行 SQL。"""
     sql = state.get("sql_query", "")
+    ok, reason = check_sql_safe(sql)
+    if not ok:
+        return {"query_result": None, "feedback": reason}
+    ok, reason = compile_check(sql)
+    if not ok:
+        return {"query_result": None, "feedback": f"SQL 无法编译：{reason}"}
     conn = get_connection()
     try:
         cur = conn.execute(sql)
         rows = [dict(r) for r in cur.fetchmany(RESULT_MAX_ROWS + 1)]
         columns = [d[0] for d in cur.description] if cur.description else []
-        return {"query_result": rows, "columns": columns, "feedback": None}
+        return {"query_result": rows, "columns": columns, "feedback": None, "tool_calls_used": state.get("tool_calls_used", 0) + 1}
     except Exception as exc:  # noqa: BLE001
-        return {"query_result": None, "columns": None, "feedback": f"SQL 执行报错：{exc}"}
+        return {"query_result": None, "columns": None, "feedback": f"SQL 执行报错：{exc}", "tool_calls_used": state.get("tool_calls_used", 0) + 1}
     finally:
         conn.close()
 
 
-def check_results(state: AgentState) -> Dict[str, Any]:
+def _check_results(state: AgentState, *, strict: bool = False) -> Dict[str, Any]:
     """节点 6：确定性规则检查 + LLM 业务语义复核。"""
     rows = state.get("query_result") or []
     columns = state.get("columns") or []
@@ -330,6 +426,11 @@ def check_results(state: AgentState) -> Dict[str, Any]:
     report = validate_result(
         rows, columns, question=current_question, max_rows=RESULT_MAX_ROWS
     )
+    if strict:
+        report = validate_strict_result(rows, columns, report)
+    else:
+        report = {**report, "validation_level": "standard"}
+    report["risk_score"] = (state.get("sql_risk") or {}).get("score", 0)
     history = list(state.get("validation_history") or [])
     if not report["ok"]:
         history.append({
@@ -358,7 +459,7 @@ def check_results(state: AgentState) -> Dict[str, Any]:
     )
     llm = _get_llm()
     resp = llm.invoke([
-        SystemMessage(content=prompts.CHECK_RESULT_SYSTEM),
+        SystemMessage(content=prompts.CHECK_RESULT_SYSTEM + (prompts.STRICT_RESULT_SYSTEM if strict else "")),
         HumanMessage(content=prompt),
     ])
     text = resp.content if isinstance(resp.content, str) else str(resp.content)
@@ -391,38 +492,57 @@ def check_results(state: AgentState) -> Dict[str, Any]:
     return {"result_validation": report, "review_issues": [], "feedback": None}
 
 
+def check_results(state: AgentState) -> Dict[str, Any]:
+    return _check_results(state)
+
+
+def check_results_strict(state: AgentState) -> Dict[str, Any]:
+    return _check_results(state, strict=True)
+
 def repair_sql(state: AgentState) -> Dict[str, Any]:
     """当前查询失败后计数并回退到 SQL 生成。"""
     return {"retry_count": state.get("retry_count", 0) + 1}
 
 
-def plan_analysis(state: AgentState) -> Dict[str, Any]:
-    """判断是否需要基于当前结果继续提出一个可查询的分析问题。"""
-    depth = state.get("analysis_depth", 0)
-    current_question = active_question(state)
-    evidence = list(state.get("analysis_evidence") or [])
-    steps = complete_plan_step(state.get("plan_steps") or [], current_question)
-    pending_step = next_plan_step(steps)
-    evidence.append(snapshot_evidence(
-        question=current_question,
+def observe_result(state: AgentState) -> Dict[str, Any]:
+    """把本轮通过质检的 SQL 结果固化为 Observation。"""
+    question = active_question(state)
+    observation = snapshot_evidence(
+        question=question,
         sql=state.get("sql_query", ""),
         rows=state.get("query_result"),
         columns=state.get("columns"),
-        depth=depth,
-    ))
+        depth=state.get("analysis_depth", 0),
+    )
+    return {
+        "current_observation": observation,
+        "analysis_evidence": [*(state.get("analysis_evidence") or []), observation],
+        "plan_steps": complete_plan_step(state.get("plan_steps") or [], question),
+    }
 
+
+def plan_analysis(state: AgentState) -> Dict[str, Any]:
+    """Analyzer 只提出下一问；是否执行由后续 Policy 决定。"""
+    depth = state.get("analysis_depth", 0)
+    current_question = active_question(state)
+    evidence = list(state.get("analysis_evidence") or [])
+    max_depth = state["workflow_plan"]["max_depth"]
+    remaining_calls = action_budget(state) - state.get("tool_calls_used", 0)
     raw_plan: Any = None
-    if depth < MAX_ANALYSIS_DEPTH:
+    if depth < max_depth and remaining_calls >= 2:
         prompt = prompts.ANALYSIS_PLANNER_TEMPLATE.format(
             question=state["question"],
             schema=state.get("schema", ""),
             depth=depth,
-            max_depth=MAX_ANALYSIS_DEPTH,
-            initial_plan=json.dumps(
-                {**(state.get("initial_plan") or {}), "steps": steps},
-                ensure_ascii=False,
-            ),
-            next_step=json.dumps(pending_step or {}, ensure_ascii=False),
+            max_depth=max_depth,
+            remaining_calls=remaining_calls,
+            confidence=state.get("confidence", 0.0),
+            previous_failures=json.dumps([
+                {"question": item.get("question"), "message": str(item.get("message", ""))[:180]}
+                for item in (state.get("previous_failures") or [])[-3:]
+            ], ensure_ascii=False),
+            initial_plan=json.dumps(state.get("initial_plan") or {}, ensure_ascii=False),
+            current_observation=json.dumps(state.get("current_observation") or {}, ensure_ascii=False),
             evidence=format_evidence(evidence),
         )
         llm = _get_llm()
@@ -432,70 +552,71 @@ def plan_analysis(state: AgentState) -> Dict[str, Any]:
         ])
         text = resp.content if isinstance(resp.content, str) else str(resp.content)
         raw_plan = _parse_json_object(text)
-
     plan = choose_drilldown(
-        raw_plan,
-        original_question=state["question"],
-        evidence=evidence,
-        depth=depth,
-        max_depth=MAX_ANALYSIS_DEPTH,
-        schema=state.get("schema", ""),
-        pending_step=pending_step,
+        raw_plan, original_question=state["question"], evidence=evidence,
+        depth=depth, max_depth=max_depth, schema=state.get("schema", ""),
     )
-    if plan["needs_followup"]:
-        followup = plan["followup_question"]
-        if pending_step and pending_step["question"] != followup:
-            for step in steps:
-                if step["id"] == pending_step["id"]:
-                    step["status"] = "superseded"
-                    break
-        if not any(step.get("question") == followup for step in steps):
-            steps.append({
-                "id": f"step_{len(steps) + 1}",
-                "question": followup,
-                "purpose": plan.get("expected_insight", ""),
-                "status": "pending",
-            })
-    else:
-        for step in steps:
-            if step.get("status") == "pending":
-                step["status"] = "skipped"
+    if depth < max_depth and remaining_calls < 2:
+        plan.update({
+            "needs_followup": False, "followup_question": "",
+            "rationale": "剩余 SQL 工具预算不足，基于已有证据总结",
+            "analysis_type": "tool_budget_limit",
+        })
     trace = list(state.get("analysis_trace") or [])
     trace.append({
         "round": depth + 1,
         "source_question": current_question,
+        "observation": state.get("current_observation"),
         **plan,
     })
-
     updates: Dict[str, Any] = {
-        "plan_steps": steps,
-        "analysis_evidence": evidence,
         "analysis_plan": plan,
         "analysis_trace": trace,
     }
-    if plan["needs_followup"]:
-        link_question = f"{state['question']}\n{plan['followup_question']}"
-        _, schema_links, linked_schema = link_question_to_schema(link_question)
-        schema_history = list(state.get("schema_link_history") or [])
-        schema_history.append(schema_links)
-        updates.update({
-            "followup_question": plan["followup_question"],
-            "schema": linked_schema,
-            "tables": schema_links["tables"],
-            "schema_links": schema_links,
-            "schema_link_history": schema_history,
-            "analysis_depth": depth + 1,
-            "retry_count": 0,
-            "feedback": None,
-            "review_issues": [],
-            "sql_query": "",
-            "query_result": None,
-            "columns": None,
-            "result_validation": None,
-        })
-    else:
+    if not plan["needs_followup"]:
         updates["followup_question"] = None
     return updates
+
+
+def prepare_followup(state: AgentState) -> Dict[str, Any]:
+    """只有 Policy 确定继续后，才准备下一轮 SQL 并变更分析状态。"""
+    plan = state.get("analysis_plan") or {}
+    followup = str(plan.get("followup_question") or "").strip()
+    steps = [dict(step) for step in state.get("plan_steps") or []]
+    if not plan.get("needs_followup") or not followup or any(
+        step.get("question") == followup for step in steps
+    ):
+        return {"feedback": "Policy 拒绝无效或重复的下钻问题"}
+    link_question = f"{state['question']}\n{followup}"
+    _, schema_links, linked_schema = link_question_to_schema(link_question)
+    history = list(state.get("schema_link_history") or [])
+    history.append(schema_links)
+    steps.append({
+        "id": f"step_{len(steps) + 1}",
+        "question": followup,
+        "purpose": plan.get("expected_insight", ""),
+        "status": "pending",
+    })
+    return {
+        "plan_steps": steps,
+        "analysis_plan": None,
+        "followup_question": followup,
+        "schema": linked_schema,
+        "tables": schema_links["tables"],
+        "schema_links": schema_links,
+            "semantic_links": schema_links.get("semantic_links"),
+            "semantic_context": render_semantic_context(schema_links.get("semantic_links") or {}),
+        "schema_link_history": history,
+        "analysis_depth": state.get("analysis_depth", 0) + 1,
+        "retry_count": 0,
+        "feedback": None,
+        "review_issues": [],
+        "sql_query": "",
+        "query_result": None,
+        "columns": None,
+        "result_validation": None,
+        "current_observation": None,
+    }
 
 
 def abandon_followup(state: AgentState) -> Dict[str, Any]:
@@ -528,6 +649,22 @@ def abandon_followup(state: AgentState) -> Dict[str, Any]:
     }
 
 
+def attribute(state: AgentState) -> Dict[str, Any]:
+    """L3: extract only evidence-backed drivers before the final summary."""
+    evidence = state.get("analysis_evidence") or []
+    llm = _get_llm()
+    resp = llm.invoke([
+        SystemMessage(content=prompts.ATTRIBUTION_SYSTEM),
+        HumanMessage(content=(
+            f"原问题：{state['question']}；已执行证据：{format_evidence(evidence)}"
+        )),
+    ])
+    raw = _parse_json_object(resp.content if isinstance(resp.content, str) else str(resp.content))
+    if not isinstance(raw, dict) or not isinstance(raw.get("evidence"), list):
+        raw = {"driver": "证据不足", "contribution": "", "evidence": [],
+               "limitations": ["归因阶段未返回有效结构化结果"]}
+    return {"attribution": raw}
+
 def analyze(state: AgentState) -> Dict[str, Any]:
     """基于完整 SQL 证据链做归因总结。"""
     evidence = list(state.get("analysis_evidence") or [])
@@ -546,7 +683,7 @@ def analyze(state: AgentState) -> Dict[str, Any]:
             ensure_ascii=False,
         ),
         analysis_trace=json.dumps(state.get("analysis_trace") or [], ensure_ascii=False),
-        evidence=format_evidence(evidence, row_limit=50),
+        evidence=format_evidence(evidence, row_limit=50) + "\n归因校验：" + json.dumps(state.get("attribution") or {}, ensure_ascii=False) + "\nPython数值概览：" + json.dumps(state.get("python_insights") or {}, ensure_ascii=False),
     )
     llm = _get_llm()
     resp = llm.invoke([
@@ -556,6 +693,36 @@ def analyze(state: AgentState) -> Dict[str, Any]:
     text = resp.content if isinstance(resp.content, str) else str(resp.content)
     return {"analysis": text, "analysis_evidence": evidence}
 
+
+def python_analysis(state: AgentState) -> Dict[str, Any]:
+    """Run one whitelisted, deterministic Python task on validated SQL rows."""
+    task = (state.get("workflow_plan") or {}).get("python_task", "none")
+    rows = state.get("query_result") or []
+    if task == "numeric_profile":
+        numeric = pd.DataFrame(rows).select_dtypes(include="number")
+        result = {"status": "ok", "task": task,
+                  "summary": numeric.describe().round(4).to_dict() if not numeric.empty else {}}
+    else:
+        result = run_python_task(task, rows)
+    updates = {"python_insights": result}
+    if result.get("retryable"):
+        updates["feedback"] = f"Python 统计工具拒绝当前 SQL 的数据粒度：{result['reason']}。请按下游工具契约重写 SQL。"
+    return updates
+
+
+def answer_simple(state: AgentState) -> Dict[str, Any]:
+    """Answer a single query directly, without an analysis-planning loop."""
+    rows = state.get("query_result") or []
+    if not rows:
+        answer = "查询没有返回数据；请检查时间范围和筛选条件。"
+    else:
+        llm = _get_llm()
+        resp = llm.invoke([
+            SystemMessage(content="根据 SQL 查询结果简洁回答用户。只能引用结果中的数值，不得编造原因。"),
+            HumanMessage(content=f"问题：{state['question']}；结果：{_format_rows(rows)}"),
+        ])
+        answer = resp.content if isinstance(resp.content, str) else str(resp.content)
+    return {"analysis": answer, "answer": answer}
 
 def decide_chart(state: AgentState) -> Dict[str, Any]:
     """节点 9：可视化决策。"""
@@ -591,107 +758,340 @@ def finalize(state: AgentState) -> Dict[str, Any]:
 
 def finalize_error(state: AgentState) -> Dict[str, Any]:
     """重试耗尽后的兜底回答。"""
-    return {"answer": f"抱歉，多次尝试后仍无法得到正确结果。最后反馈：{state.get('feedback')}"}
+    reason = state.get("feedback") or "SQL 动作预算已用尽"
+    return {"answer": f"抱歉，无法完成查询：{reason}"}
 
 
 # ---------------------------------------------------------------------------
 # 路由
 # ---------------------------------------------------------------------------
 
-def route_after_intent(state: AgentState) -> str:
-    return "direct_answer" if state.get("intent") == "other" else "retrieve_schema"
+def action_budget(state: AgentState) -> int:
+    """优先使用 Policy 状态中的预算，兼容直接调用节点的旧状态。"""
+    budget = state.get("max_tool_calls")
+    if isinstance(budget, int) and not isinstance(budget, bool) and budget > 0:
+        return budget
+    return state["workflow_plan"]["max_tool_calls"]
 
+
+def route_after_planner(state: AgentState) -> str:
+    return state["workflow_plan"]["next_action"]
+
+
+def route_after_tool_check(state: AgentState) -> str:
+    return (state["workflow_plan"]["sql_action"] if (state.get("tool_check") or {}).get("ok")
+            else "answer_python_unavailable")
+
+def route_after_schema(state: AgentState) -> str:
+    plan = state["workflow_plan"]
+    return "lookup_metric" if plan["needs_metric_lookup"] else route_after_lookup(state)
+
+
+def route_after_lookup(state: AgentState) -> str:
+    return "create_analysis_plan" if state["workflow_plan"]["needs_drilldown"] else "generate_sql"
+
+
+def route_after_generate(state: AgentState) -> str:
+    if state.get("tool_calls_used", 0) >= action_budget(state):
+        return "finalize_error"
+    return "assess_sql_risk"
+
+
+def route_after_risk(state: AgentState) -> str:
+    report = state.get("sql_risk") or {}
+    return "review_sql" if report.get("requires_llm_review") else "execute_sql"
 
 def route_after_review(state: AgentState) -> str:
     return "repair_sql" if state.get("feedback") else "execute_sql"
 
 
 def route_after_execute(state: AgentState) -> str:
-    return "repair_sql" if state.get("feedback") else "check_results"
+    if state.get("feedback"):
+        return "repair_sql"
+    plan = state["workflow_plan"]
+    risk = state.get("sql_risk") or {}
+    if risk.get("strong_validation"):
+        return "check_results_strict"
+    if plan["complexity"] >= 2 or risk.get("requires_llm_review"):
+        return "check_results"
+    return route_after_check(state)
 
 
 def route_after_check(state: AgentState) -> str:
-    return "repair_sql" if state.get("feedback") else "plan_analysis"
+    if state.get("feedback"):
+        return "repair_sql"
+    plan = state["workflow_plan"]
+    if plan["needs_drilldown"]:
+        return "observe_result"
+    if plan.get("follow_up_action") == "python_analysis":
+        return "python_analysis"
+    return "answer_simple" if plan["complexity"] == 1 else route_after_optional(state)
+
+
+def summary_action(state: AgentState) -> str:
+    return ("python_analysis" if state["workflow_plan"].get("follow_up_action") == "python_analysis"
+            else route_after_optional(state))
+
+
+def analysis_policy_decision(state: AgentState) -> Tuple[str, str]:
+    """综合证据充分度、边际收益、失败历史和预算选择继续或收束。"""
+    plan = state.get("analysis_plan") or {}
+    if not plan.get("needs_followup"):
+        return summary_action(state), str(plan.get("rationale") or "当前证据足以总结")
+    remaining = action_budget(state) - state.get("tool_calls_used", 0)
+    if remaining < 2:
+        return summary_action(state), "剩余预算不足以完成一轮 SQL 生成和执行"
+    confidence = float(state.get("confidence") or 0)
+    gain = plan.get("information_gain", 5)
+    try:
+        gain = float(gain)
+    except (TypeError, ValueError):
+        gain = 5.0
+    if confidence >= 0.85 and (gain <= 2 or remaining <= 2):
+        return summary_action(state), "证据充分度较高且继续下钻的边际收益有限"
+    failures = list(state.get("previous_failures") or [])
+    followup = str(plan.get("followup_question") or "")
+    related = [item for item in failures if item.get("question") == followup]
+    if len(related) >= 2 or (len(failures) >= 2 and remaining <= 3):
+        return summary_action(state), "近期失败过多，继续查询的预算风险高"
+    return "prepare_followup", "证据仍不充分且预算允许，执行下一轮下钻"
 
 
 def route_after_analysis_plan(state: AgentState) -> str:
-    plan = state.get("analysis_plan") or {}
-    return "generate_sql" if plan.get("needs_followup") else "analyze"
+    return analysis_policy_decision(state)[0]
 
 
 def route_after_repair(state: AgentState) -> str:
-    if state.get("retry_count", 0) < MAX_RETRIES:
+    budget = action_budget(state)
+    failures = list(state.get("previous_failures") or [])
+    latest = failures[-1] if failures else {}
+    repeated = sum(
+        item.get("question") == latest.get("question")
+        and item.get("message") == latest.get("message")
+        for item in failures
+    ) if latest else 0
+    if repeated >= 2:
+        return ("abandon_followup" if state.get("analysis_evidence")
+                else "finalize_error")
+    if state.get("retry_count", 0) < MAX_RETRIES and state.get("tool_calls_used", 0) + 1 < budget:
         return "generate_sql"
     if state.get("analysis_evidence") and state.get("analysis_depth", 0) > 0:
         return "abandon_followup"
     return "finalize_error"
 
 
-# ---------------------------------------------------------------------------
-# 组装图
-# ---------------------------------------------------------------------------
+def route_after_optional(state: AgentState) -> str:
+    plan = state["workflow_plan"]
+    if plan["needs_attribution"]:
+        return "attribute"
+    return "decide_chart" if plan["needs_visualization"] else "analyze"
+
+
+def route_after_python(state: AgentState) -> str:
+    if state.get("feedback"):
+        return "repair_sql"
+    result = state.get("python_insights") or {}
+    if result.get("status") != "ok":
+        return "answer_python_unavailable"
+    return route_after_optional(state)
+
+
+def route_after_attribution(state: AgentState) -> str:
+    return "decide_chart" if state["workflow_plan"]["needs_visualization"] else "analyze"
+
+def route_after_chart(state: AgentState) -> str:
+    return "finalize" if state["workflow_plan"]["complexity"] == 1 else "analyze"
+
+def route_after_answer(state: AgentState) -> str:
+    plan = state["workflow_plan"]
+    rows = state.get("query_result") or []
+    return "decide_chart" if plan["needs_visualization"] and len(rows) > 1 else "end"
+
+
+def route_after_analyze(state: AgentState) -> str:
+    return "finalize"
+
+# 各工具只返回 Observation；下一步由统一 Policy 读取状态决定。
+POLICY_RESOLVERS = {
+    "plan_workflow": route_after_planner,
+    "check_tool_inputs": route_after_tool_check,
+    "retrieve_schema": route_after_schema,
+    "lookup_metric": route_after_lookup,
+    "create_analysis_plan": lambda state: "generate_sql",
+    "generate_sql": route_after_generate,
+    "assess_sql_risk": route_after_risk,
+    "review_sql": route_after_review,
+    "execute_sql": route_after_execute,
+    "check_results": route_after_check,
+    "check_results_strict": route_after_check,
+    "repair_sql": route_after_repair,
+    "observe_result": lambda state: "plan_analysis",
+    "plan_analysis": route_after_analysis_plan,
+    "prepare_followup": lambda state: (
+        "abandon_followup" if state.get("feedback") and state.get("analysis_evidence")
+        else "finalize_error" if state.get("feedback") else "generate_sql"
+    ),
+    "abandon_followup": route_after_optional,
+    "python_analysis": route_after_python,
+    "attribute": route_after_attribution,
+    "answer_simple": route_after_answer,
+    "analyze": route_after_analyze,
+    "decide_chart": route_after_chart,
+    "direct_answer": lambda state: "end",
+    "answer_python_unavailable": lambda state: "end",
+    "finalize": lambda state: "end",
+    "finalize_error": lambda state: "end",
+}
+
+
+def policy(state: AgentState) -> Dict[str, Any]:
+    """每步重新评估证据、失败和预算，写入真正控制图的 next_action。"""
+    last_action = state.get("last_action", "")
+    assessment = evidence_sufficiency(state)
+    decision_state = {**state, "confidence": assessment["score"]}
+    reason = ""
+    if last_action == "plan_analysis":
+        action, reason = analysis_policy_decision(decision_state)
+    else:
+        resolver = POLICY_RESOLVERS.get(last_action)
+        action = resolver(decision_state) if resolver is not None else "finalize_error"
+    if action not in POLICY_RESOLVERS and action != "end":
+        action, reason = "finalize_error", "未知动作被安全拦截"
+    remaining = max(0, action_budget(decision_state) - state.get("tool_calls_used", 0)) if state.get("workflow_plan") else 0
+    trace = list(state.get("policy_trace") or [])
+    trace.append({
+        "after": last_action,
+        "next_action": action,
+        "tool_calls_used": state.get("tool_calls_used", 0),
+        "remaining_calls": remaining,
+        "confidence": assessment["score"],
+        "evidence_rounds": assessment["evidence_rounds"],
+        "failure_count": assessment["failure_count"],
+        "reason": reason,
+    })
+    updates: Dict[str, Any] = {
+        "next_action": action,
+        "policy_trace": trace,
+        "confidence": assessment["score"],
+        "confidence_detail": assessment,
+    }
+    plan = state.get("analysis_plan") or {}
+    if last_action == "plan_analysis" and plan.get("needs_followup") and action != "prepare_followup":
+        stopped = {
+            **plan,
+            "proposed_followup": plan.get("followup_question"),
+            "needs_followup": False,
+            "followup_question": "",
+            "analysis_type": "policy_stop",
+            "rationale": reason,
+        }
+        analysis_trace = list(state.get("analysis_trace") or [])
+        if analysis_trace:
+            analysis_trace[-1] = {**analysis_trace[-1], **stopped}
+        updates.update({
+            "analysis_plan": stopped,
+            "analysis_trace": analysis_trace,
+            "followup_question": None,
+        })
+    return updates
+
+
+def route_next_action(state: AgentState) -> str:
+    return state.get("next_action") or "finalize_error"
+
+
+TOOL_ACTIONS = {
+    "check_tool_inputs", "retrieve_schema", "lookup_metric", "generate_sql",
+    "assess_sql_risk", "review_sql", "execute_sql", "check_results",
+    "check_results_strict", "python_analysis", "decide_chart",
+}
+
+
+def tracked_action(name: str, handler):
+    """记录实际执行动作；工具结果只保存简短审计信息。"""
+    def invoke(state: AgentState) -> Dict[str, Any]:
+        update = handler(state) or {}
+        attempts = [*(state.get("attempted_actions") or []), name]
+        event = {
+            "action": name,
+            "analysis_depth": state.get("analysis_depth", 0),
+            "tool_calls_used": update.get("tool_calls_used", state.get("tool_calls_used", 0)),
+            "feedback": update.get("feedback"),
+        }
+        history = [*(state.get("tool_history") or [])]
+        if name in TOOL_ACTIONS:
+            history.append(event)
+        if update.get("feedback") and name in TOOL_ACTIONS | {"prepare_followup"}:
+            failure = {
+                "action": name,
+                "question": active_question(state),
+                "message": str(update["feedback"]),
+                "analysis_depth": state.get("analysis_depth", 0),
+            }
+            result_failures = [*(state.get("previous_failures") or []), failure]
+        else:
+            result_failures = list(state.get("previous_failures") or [])
+        result = {
+            **update,
+            "last_action": name,
+            "attempted_actions": attempts,
+            "tool_history": history,
+            "previous_failures": result_failures,
+        }
+        if name in {"generate_sql", "execute_sql"}:
+            sql_event = {
+                "action": name,
+                "question": active_question(state),
+                "sql": update.get("sql_query", state.get("sql_query", "")),
+                "analysis_depth": state.get("analysis_depth", 0),
+                "feedback": update.get("feedback"),
+            }
+            if name == "execute_sql":
+                rows = update.get("query_result")
+                sql_event["row_count"] = len(rows) if rows is not None else None
+            result["sql_history"] = [*(state.get("sql_history") or []), sql_event]
+        return result
+    return invoke
 
 def build_graph():
     g = StateGraph(AgentState)
-
-    g.add_node("classify_intent", classify_intent)
-    g.add_node("direct_answer", direct_answer)
-    g.add_node("retrieve_schema", retrieve_schema)
-    g.add_node("create_analysis_plan", create_analysis_plan)
-    g.add_node("generate_sql", generate_sql)
-    g.add_node("review_sql", review_sql)
-    g.add_node("execute_sql", execute_sql)
-    g.add_node("check_results", check_results)
-    g.add_node("repair_sql", repair_sql)
-    g.add_node("plan_analysis", plan_analysis)
-    g.add_node("abandon_followup", abandon_followup)
-    g.add_node("analyze", analyze)
-    g.add_node("decide_chart", decide_chart)
-    g.add_node("finalize", finalize)
-    g.add_node("finalize_error", finalize_error)
-
-    g.add_edge(START, "classify_intent")
+    handlers = {
+        "plan_workflow": plan_workflow,
+        "check_tool_inputs": check_tool_inputs,
+        "answer_python_unavailable": answer_python_unavailable,
+        "direct_answer": direct_answer,
+        "retrieve_schema": retrieve_schema,
+        "lookup_metric": lookup_metric,
+        "create_analysis_plan": create_analysis_plan,
+        "generate_sql": generate_sql,
+        "assess_sql_risk": assess_sql_risk,
+        "review_sql": review_sql,
+        "execute_sql": execute_sql,
+        "check_results": check_results,
+        "check_results_strict": check_results_strict,
+        "repair_sql": repair_sql,
+        "observe_result": observe_result,
+        "plan_analysis": plan_analysis,
+        "prepare_followup": prepare_followup,
+        "attribute": attribute,
+        "abandon_followup": abandon_followup,
+        "python_analysis": python_analysis,
+        "answer_simple": answer_simple,
+        "analyze": analyze,
+        "decide_chart": decide_chart,
+        "finalize": finalize,
+        "finalize_error": finalize_error,
+    }
+    for name, handler in handlers.items():
+        g.add_node(name, tracked_action(name, handler))
+    g.add_node("policy", policy)
+    g.add_edge(START, "plan_workflow")
+    for name in handlers:
+        g.add_edge(name, "policy")
     g.add_conditional_edges(
-        "classify_intent", route_after_intent,
-        {"direct_answer": "direct_answer", "retrieve_schema": "retrieve_schema"},
+        "policy", route_next_action,
+        {**{name: name for name in handlers}, "end": END},
     )
-    g.add_edge("direct_answer", END)
-
-    g.add_edge("retrieve_schema", "create_analysis_plan")
-    g.add_edge("create_analysis_plan", "generate_sql")
-    g.add_edge("generate_sql", "review_sql")
-    g.add_conditional_edges(
-        "review_sql", route_after_review,
-        {"repair_sql": "repair_sql", "execute_sql": "execute_sql"},
-    )
-    g.add_conditional_edges(
-        "execute_sql", route_after_execute,
-        {"repair_sql": "repair_sql", "check_results": "check_results"},
-    )
-    g.add_conditional_edges(
-        "check_results", route_after_check,
-        {"repair_sql": "repair_sql", "plan_analysis": "plan_analysis"},
-    )
-    g.add_conditional_edges(
-        "repair_sql", route_after_repair,
-        {
-            "generate_sql": "generate_sql",
-            "abandon_followup": "abandon_followup",
-            "finalize_error": "finalize_error",
-        },
-    )
-
-    g.add_conditional_edges(
-        "plan_analysis", route_after_analysis_plan,
-        {"generate_sql": "generate_sql", "analyze": "analyze"},
-    )
-    g.add_edge("abandon_followup", "analyze")
-
-    g.add_edge("analyze", "decide_chart")
-    g.add_edge("decide_chart", "finalize")
-    g.add_edge("finalize", END)
-    g.add_edge("finalize_error", END)
-
     return g.compile()
 
 
@@ -710,7 +1110,7 @@ def run_agent(question: str) -> Tuple[AgentState, List[str]]:
     for chunk in _graph.stream(
         initial,
         stream_mode="updates",
-        config={"recursion_limit": 25 + (MAX_ANALYSIS_DEPTH + 1) * (MAX_RETRIES + 5)},
+        config={"recursion_limit": 60 + (MAX_ANALYSIS_DEPTH + 1) * (MAX_RETRIES + 12) * 2},
     ):
         for node, update in chunk.items():
             steps.append(node)

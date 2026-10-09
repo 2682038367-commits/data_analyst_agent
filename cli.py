@@ -1,6 +1,7 @@
 """命令行快速测试：python cli.py "你的问题"。"""
 from __future__ import annotations
 
+import json
 import sys
 
 from src.db import init_db
@@ -47,6 +48,21 @@ def main() -> None:
                 f"- 第 {decision.get('round')} 轮: {decision.get('rationale', '')}"
                 + (f" -> {followup}" if followup else "")
                 + gain_label
+            )
+    python_result = result.get("python_insights") or {}
+    if python_result:
+        print("\nPython 统计分析:")
+        print(json.dumps(python_result, ensure_ascii=False, indent=2))
+    policy_trace = result.get("policy_trace") or []
+    if policy_trace:
+        print("\nPolicy 路由:")
+        print(f"证据充分度：{result.get('confidence', 0.0):.2f}（规则评分，非统计概率）")
+        print(f"失败记录：{len(result.get('previous_failures') or [])} 次")
+        for decision in policy_trace:
+            print(
+                f"  {decision.get('after')} -> {decision.get('next_action')} "
+                f"(充分度 {decision.get('confidence', 0):.2f}, "
+                f"剩余 SQL 动作 {decision.get('remaining_calls', 0)})"
             )
     print("\n回答:\n", result.get("answer"))
     print("\n图表配置:", result.get("chart"))

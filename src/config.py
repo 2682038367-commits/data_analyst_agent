@@ -69,6 +69,12 @@ LLM_PROXY = os.getenv("LLM_PROXY", "")
 
 # ---- Database ----
 DB_PATH = Path(os.getenv("DB_PATH", BASE_DIR / "data" / "ecommerce.db"))
+# 设为 none/off/空字符串可运行纯 Schema Linking；相对路径以项目根目录为基准。
+_semantic_setting = os.getenv("SEMANTIC_CONFIG_PATH", "semantic_configs/ecommerce.yaml").strip()
+SEMANTIC_CONFIG_PATH = (
+    None if _semantic_setting.lower() in {"", "none", "off"}
+    else (BASE_DIR / _semantic_setting).resolve()
+)
 DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 
 # ---- Agent ----

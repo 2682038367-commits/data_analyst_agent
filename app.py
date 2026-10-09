@@ -38,6 +38,16 @@ def render_result(result: Dict[str, Any], steps: List[str]) -> None:
                 )
                 st.markdown(f"- 第 {attempt.get('retry', 0) + 1} 次结果：{messages}")
 
+    risk = result.get("sql_risk") or {}
+    if risk:
+        with st.expander("⚖️ SQL Risk Scorer", expanded=False):
+            st.caption(f"当前风险：{risk.get('tier', 'unknown')} · {risk.get('score', 0)} 分")
+            for feature in risk.get("features") or []:
+                st.markdown(f"- +{feature.get('points', 0)} {feature.get('detail', '')}")
+            history = result.get("sql_risk_history") or []
+            if len(history) > 1:
+                st.caption(f"本次共评估 {len(history)} 条候选 SQL（含重试和下钻）")
+
     schema_links = result.get("schema_links") or {}
     if schema_links:
         with st.expander("🔗 Schema Linking", expanded=False):
@@ -63,6 +73,18 @@ def render_result(result: Dict[str, Any], steps: List[str]) -> None:
                 st.markdown(
                     f"- 指标：**{metric.get('name')}** = `{metric.get('formula')}`"
                 )
+
+    workflow_plan = result.get("workflow_plan") or {}
+    if workflow_plan:
+        with st.expander("🧭 Workflow Planner", expanded=False):
+            st.caption(f"分析等级：{workflow_plan.get('level', '未知')} · 最大下钻：{workflow_plan.get('max_depth', 0)} 轮")
+            st.json(workflow_plan)
+            st.caption(f"SQL 动作：{result.get('tool_calls_used', 0)} / {workflow_plan.get('max_tool_calls', 0)}")
+
+    python_result = result.get("python_insights") or {}
+    if python_result:
+        with st.expander("🐍 Python 统计分析", expanded=python_result.get("status") == "ok"):
+            st.json(python_result)
 
     initial_plan = result.get("initial_plan") or {}
     if initial_plan:
@@ -109,6 +131,30 @@ def render_result(result: Dict[str, Any], steps: List[str]) -> None:
                             f"未选：{candidate.get('question')}；"
                             f"{candidate.get('reason', '信息增益较低')}"
                         )
+
+    policy_trace = result.get("policy_trace") or []
+    if policy_trace:
+        with st.expander("🧭 Policy 动作路由", expanded=False):
+            st.caption(
+                f"任务：{result.get('task_type', '')} · "
+                f"复杂度：L{result.get('complexity', 0)} · "
+                f"SQL 工具调用：{result.get('tool_calls_used', 0)}/{result.get('max_tool_calls', 0)}"
+            )
+            score = result.get("confidence", 0.0)
+            failures = len(result.get("previous_failures") or [])
+            st.caption(
+                f"证据充分度：{score:.2f}（规则评分，非统计概率） · "
+                f"失败记录：{failures} 次"
+            )
+            for decision in policy_trace:
+                st.markdown(
+                    f"- `{decision.get('after', '')}` → "
+                    f"`{decision.get('next_action', '')}` "
+                    f"（充分度 {decision.get('confidence', 0):.2f}，"
+                    f"剩余 SQL 动作 {decision.get('remaining_calls', 0)}）"
+                )
+                if decision.get("reason"):
+                    st.caption(decision["reason"])
 
     evidence = result.get("analysis_evidence") or []
     display_rows = result.get("query_result")

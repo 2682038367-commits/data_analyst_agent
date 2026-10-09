@@ -195,6 +195,34 @@ def validate_result(
     }
 
 
+def validate_strict_result(
+    rows: Sequence[Dict[str, Any]],
+    columns: Sequence[str],
+    report: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Extra high-confidence invariants for high-risk SQL results."""
+    issues = list(report.get("issues") or [])
+    for column in columns:
+        label = column.lower()
+        values = [row.get(column) for row in rows]
+        if values and all(value is None for value in values) and re.search(
+            r"金额|销售额|营收|收入|人数|用户数|客户数|订单数|数量|件数|率|占比|gmv|revenue|count|amount|rate|ratio",
+            label, re.I,
+        ):
+            issues.append(_issue(
+                "all_null_metric", f"高风险查询的指标列「{column}」全部为 NULL",
+                column=column, expected="指标至少有一个非空值",
+            ))
+        if re.search(r"小数|fraction|decimal|proportion", label, re.I):
+            invalid = [value for value in _numeric_values(rows, column) if value < 0 or value > 1]
+            if invalid:
+                issues.append(_issue(
+                    "decimal_ratio_out_of_range",
+                    f"标记为小数比例的列「{column}」超出 [0, 1]",
+                    column=column, observed=invalid[:3], expected="0 <= 小数比例 <= 1",
+                ))
+    return {**report, "ok": not issues, "issues": issues, "validation_level": "strong"}
+
 def format_validation_feedback(report: Dict[str, Any]) -> str:
     """把结构化报告转为 SQL 生成节点可直接使用的修复反馈。"""
     messages = [str(item.get("message", "未知异常")) for item in report.get("issues", [])]

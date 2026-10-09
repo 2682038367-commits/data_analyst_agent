@@ -11,7 +11,7 @@ import sqlite3
 from pathlib import Path
 from typing import List, Optional
 
-from .config import DB_PATH
+from .config import BASE_DIR, DB_PATH
 
 # ---------------------------------------------------------------------------
 # 连接
@@ -88,7 +88,13 @@ CITIES = ["北京", "上海", "广州", "深圳", "杭州", "成都", "武汉", 
 
 
 def init_db(db_path: Path | str = DB_PATH) -> None:
-    """建表并灌入示例数据（幂等：已有数据则跳过）。"""
+    """只初始化仓库自带演示库；绝不修改用户接入的业务数据库。"""
+    target = Path(db_path).resolve()
+    demo = (BASE_DIR / "data" / "ecommerce.db").resolve()
+    if target != demo:
+        if not target.is_file():
+            raise FileNotFoundError(f"业务数据库不存在：{target}")
+        return
     conn = get_connection(db_path)
     try:
         conn.executescript(SCHEMA_SQL)

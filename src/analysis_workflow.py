@@ -95,7 +95,7 @@ def normalize_initial_plan(
     max_followups: int,
     schema: str = "",
 ) -> Dict[str, Any]:
-    """把查询前的模型规划压缩成可执行、有限且可审计的步骤。"""
+    """查询前只确定第一步；后续步骤必须由实际观察结果产生。"""
     data = raw_plan if isinstance(raw_plan, dict) else {}
     question_type = str(data.get("question_type") or infer_question_type(question)).strip()
     if question_type not in QUESTION_TYPES or not isinstance(raw_plan, dict):
@@ -125,7 +125,7 @@ def normalize_initial_plan(
             "purpose": str(item.get("purpose") or "").strip(),
             "status": "pending",
         })
-        if len(steps) >= max(1, max_followups + 1):
+        if len(steps) >= 1:
             break
     if dropped_reasons:
         limitations = data.get("limitations")
@@ -142,7 +142,7 @@ def normalize_initial_plan(
         steps = [{
             "id": "step_1",
             "question": (
-                "按订单状态统计订单数（已完成、待支付、已取消）"
+                "统计当前数据集中可观测记录的数量"
                 if dropped_reasons else question.strip()
             ),
             "purpose": "回答用户原始问题",
@@ -305,7 +305,6 @@ def choose_drilldown(
     depth: int,
     max_depth: int,
     schema: str = "",
-    pending_step: Mapping[str, Any] | None = None,
 ) -> Dict[str, Any]:
     """从候选下钻中选最高信息增益的一项，同时保留提前停止与深度保护。"""
     if depth >= max_depth:
@@ -344,14 +343,6 @@ def choose_drilldown(
             "analysis_type": data.get("analysis_type", "direct"),
             "expected_insight": data.get("expected_insight", ""),
             "information_gain": data.get("information_gain", 3),
-        })
-    if pending_step and pending_step.get("question"):
-        candidates.append({
-            "question": pending_step["question"],
-            "rationale": "模型输出不可用或其他候选不可执行时，继续查询前计划",
-            "analysis_type": "planned_followup",
-            "expected_insight": pending_step.get("purpose", ""),
-            "information_gain": 0,
         })
 
     def score(item: Mapping[str, Any]) -> float:
@@ -430,4 +421,60 @@ def choose_drilldown(
         "expected_insight": "",
         "answer_sufficient": sufficient is True,
         "considered_candidates": considered,
+    }
+
+def evidence_sufficiency(state: Mapping[str, Any]) -> Dict[str, Any]:
+    """可解释的取证充分度启发式；分数不是统计置信概率。"""
+    evidence = list(state.get("analysis_evidence") or [])
+    valid = [
+        item for item in evidence if isinstance(item, Mapping)
+        and (
+            isinstance(item.get("row_count"), int) and item["row_count"] > 0
+            or item.get("row_count") is None and bool(item.get("rows"))
+        )
+    ]
+    count = len(valid)
+    distinct = len({str(item.get("question") or "").strip() for item in valid})
+    validation = state.get("result_validation") or {}
+    plan = state.get("analysis_plan") or {}
+    failures = list(state.get("previous_failures") or [])
+    latest = evidence[-1] if evidence and isinstance(evidence[-1], Mapping) else {}
+
+    base = 0.18 if count else 0.0
+    coverage = 0.14 * min(count, 3)
+    validated = 0.10 if count and validation.get("ok") is True else 0.0
+    diversity = 0.08 if count >= 2 and distinct >= 2 else 0.0
+    sufficient = 0.20 if count and plan.get("answer_sufficient") is True else 0.0
+    try:
+        gain = float(plan.get("information_gain", 5))
+    except (TypeError, ValueError):
+        gain = 5.0
+    if not math.isfinite(gain):
+        gain = 5.0
+    marginal = (
+        0.10 if count >= 2
+        and (plan.get("needs_followup") or plan.get("analysis_type") == "policy_stop")
+        and 0 <= gain <= 2 else 0.0
+    )
+    failure_penalty = 0.06 * min(len(failures), 3)
+    empty_penalty = 0.15 if evidence and not count else 0.0
+    truncation_penalty = 0.08 if latest.get("truncated") else 0.0
+    score = round(max(0.0, min(0.99,
+        base + coverage + validated + diversity + sufficient + marginal
+        - failure_penalty - empty_penalty - truncation_penalty,
+    )), 2)
+    return {
+        "score": score,
+        "evidence_rounds": count,
+        "distinct_questions": distinct,
+        "validation_ok": validation.get("ok") is True,
+        "failure_count": len(failures),
+        "information_gain": gain if (plan.get("needs_followup") or plan.get("analysis_type") == "policy_stop") else None,
+        "components": {
+            "base": base, "coverage": coverage, "validated": validated,
+            "diversity": diversity, "answer_sufficient": sufficient,
+            "marginal_gain": marginal, "failure_penalty": failure_penalty,
+            "empty_penalty": empty_penalty, "truncation_penalty": truncation_penalty,
+        },
+        "note": "规则化证据充分度，仅用于资源路由；不是概率或统计置信区间",
     }

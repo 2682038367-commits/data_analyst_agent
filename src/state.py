@@ -4,7 +4,18 @@ LangGraph 各节点通过读写这个共享状态对象来协作。
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, TypedDict
+from typing import Any, Dict, List, Literal, Optional, TypedDict
+
+
+NextAction = Literal[
+    "plan_workflow",
+    "check_tool_inputs", "direct_answer", "retrieve_schema", "lookup_metric",
+    "create_analysis_plan", "generate_sql", "assess_sql_risk", "review_sql",
+    "execute_sql", "check_results", "check_results_strict", "repair_sql",
+    "observe_result", "plan_analysis", "prepare_followup", "attribute", "abandon_followup",
+    "python_analysis", "answer_simple", "analyze", "decide_chart",
+    "answer_python_unavailable", "finalize", "finalize_error", "end",
+]
 
 
 class AgentState(TypedDict, total=False):
@@ -13,11 +24,28 @@ class AgentState(TypedDict, total=False):
 
     # 意图识别
     intent: str  # "database" | "other"
+    workflow_plan: Optional[Dict[str, Any]]
+    task_type: str
+    complexity: int
+    max_tool_calls: int
+    next_action: NextAction
+    last_action: str
+    attempted_actions: List[str]
+    tool_history: List[Dict[str, Any]]
+    sql_history: List[Dict[str, Any]]
+    policy_trace: List[Dict[str, Any]]
+    previous_failures: List[Dict[str, Any]]
+    confidence: float  # 证据充分度启发式分数，不是统计置信概率
+    confidence_detail: Dict[str, Any]
+    tool_check: Optional[Dict[str, Any]]
+    tool_calls_used: int
 
     # schema 检索
     schema: str
     tables: List[str]
     schema_links: Optional[Dict[str, Any]]
+    semantic_links: Optional[Dict[str, Any]]
+    semantic_context: str
     schema_link_history: List[Dict[str, Any]]
     # 查询前分析计划及各步骤执行状态
     initial_plan: Optional[Dict[str, Any]]
@@ -25,6 +53,8 @@ class AgentState(TypedDict, total=False):
 
     # SQL 生成 / 审查 / 执行
     sql_query: str
+    sql_risk: Optional[Dict[str, Any]]
+    sql_risk_history: List[Dict[str, Any]]
     # 修复反馈：语义审查问题 / 执行错误 / 结果异常，统一作为「回炉重造」的信号
     feedback: Optional[str]
     # 审查/质检发现的问题清单（供展示）
@@ -42,8 +72,11 @@ class AgentState(TypedDict, total=False):
     analysis_plan: Optional[Dict[str, Any]]
     analysis_trace: List[Dict[str, Any]]
     analysis_evidence: List[Dict[str, Any]]
+    current_observation: Optional[Dict[str, Any]]
 
     # 分析 / 可视化 / 回答
+    python_insights: Optional[Dict[str, Any]]
+    attribution: Optional[Dict[str, Any]]
     analysis: str
     chart: Optional[Dict[str, Any]]
     answer: str
@@ -54,13 +87,32 @@ def default_state(question: str = "") -> AgentState:
     return AgentState(
         question=question,
         intent="",
+        workflow_plan=None,
+        task_type="",
+        complexity=0,
+        max_tool_calls=0,
+        next_action="plan_workflow",
+        last_action="",
+        attempted_actions=[],
+        tool_history=[],
+        sql_history=[],
+        policy_trace=[],
+        previous_failures=[],
+        confidence=0.0,
+        confidence_detail={},
+        tool_check=None,
+        tool_calls_used=0,
         schema="",
         tables=[],
         schema_links=None,
+        semantic_links=None,
+        semantic_context="",
         schema_link_history=[],
         initial_plan=None,
         plan_steps=[],
         sql_query="",
+        sql_risk=None,
+        sql_risk_history=[],
         feedback=None,
         review_issues=None,
         query_result=None,
@@ -73,6 +125,9 @@ def default_state(question: str = "") -> AgentState:
         analysis_plan=None,
         analysis_trace=[],
         analysis_evidence=[],
+        current_observation=None,
+        python_insights=None,
+        attribution=None,
         analysis="",
         chart=None,
         answer="",

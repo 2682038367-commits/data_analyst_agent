@@ -118,7 +118,7 @@ class SchemaLinkingTests(unittest.TestCase):
         catalog, links, schema = link_question_to_schema(
             "线上渠道订单量", self.db_path
         )
-        self.assertEqual(catalog["version"], 2)
+        self.assertEqual(catalog["version"], 3)
         self.assertIn("orders.channel", {item["column"] for item in links["value_links"]})
         self.assertIn("## 字段值链接", schema)
         self.assertIn("## 业务指标", schema)

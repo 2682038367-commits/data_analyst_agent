@@ -1,0 +1,134 @@
+"""Validate and normalize three-level workflow plans before graph routing."""
+from __future__ import annotations
+
+import re
+from typing import Any
+
+TASK_ALIASES = {
+    "metric_query": "lookup", "trend_analysis": "trend",
+    "anomaly_diagnosis": "root_cause", "attribution_analysis": "root_cause",
+    "user_segmentation": "segment", "funnel_retention": "retention",
+}
+TASK_TYPES = {"lookup", "trend", "comparison", "root_cause", "segment", "retention", "other"}
+LEVEL_BY_TASK = {
+    "lookup": 1, "trend": 2, "comparison": 2,
+    "root_cause": 3, "segment": 2, "retention": 2, "other": 0,
+}
+
+
+def normalize_workflow_plan(raw: Any, *, question: str = "", max_depth: int = 3) -> dict[str, Any]:
+    """Map model output to safe L1/L2/L3 routes; ambiguous plans take a deeper path."""
+    data = raw if isinstance(raw, dict) else {}
+    raw_task = data.get("task_type")
+    task = TASK_ALIASES.get(raw_task, raw_task) if isinstance(raw_task, str) else None
+    if task not in TASK_TYPES:
+        task = "root_cause"
+    raw_level = data.get("complexity")
+    level_aliases = {"low": 1, "medium": 2, "high": 3}
+    if isinstance(raw_level, int) and not isinstance(raw_level, bool) and raw_level in (1, 2, 3):
+        level = raw_level
+    else:
+        level = level_aliases.get(raw_level, LEVEL_BY_TASK[task]) if isinstance(raw_level, str) else LEVEL_BY_TASK[task]
+    ambiguity = data.get("ambiguity", "low" if isinstance(raw, dict) else "high")
+    if not isinstance(ambiguity, str) or ambiguity not in {"low", "medium", "high"}:
+        ambiguity = "high"
+    if task != "other":
+        level = max(level, LEVEL_BY_TASK[task])
+        if ambiguity != "low":
+            level = max(level, 2)
+        if re.search(r"为什么|原因|归因|导致|为何|怎么回事", question):
+            level = 3
+            task = "root_cause"
+        elif level == 1 and re.search(r"趋势|各月|每月|各渠道|差异|对比|比较", question):
+            level = 2
+            task = "trend" if re.search(r"趋势|各月|每月", question) else "comparison"
+    else:
+        level = 0
+
+    def flag(name: str, legacy: str, default: bool) -> bool:
+        value = data.get(name, data.get(legacy))
+        return value if isinstance(value, bool) else default
+
+    requested_python_task = data.get("python_task")
+    group_question = bool(
+        re.search(r"客单价.*渠道|渠道.*客单价", question)
+        and re.search(r"显著|统计检验|显著性|ANOVA|Kruskal|p\s*值", question, re.I)
+    )
+    correlation_question = bool(
+        re.search(r"广告.*(?:投入|花费|支出)|ad.?spend", question, re.I)
+        and re.search(r"销售额|营收|收入|revenue", question, re.I)
+        and re.search(r"相关|关系|回归|影响|correlation|regression", question, re.I)
+    )
+    if group_question:
+        python_task = "group_significance_test"
+    elif correlation_question:
+        python_task = "correlation_regression"
+    elif isinstance(requested_python_task, str) and requested_python_task in {
+        "group_significance_test", "correlation_regression", "numeric_profile"
+    }:
+        python_task = requested_python_task
+    elif isinstance(requested_python_task, str) and requested_python_task:
+        python_task = "unsupported"
+    elif data.get("needs_python") is True:
+        python_task = "numeric_profile"
+    else:
+        python_task = "none"
+    if task == "other" and (group_question or correlation_question):
+        task, level = "comparison", 2
+    if python_task in {"group_significance_test", "correlation_regression", "unsupported"} and task != "other":
+        level = max(level, 2)
+        if task == "lookup":
+            task = "comparison"
+
+    plan = {
+        "task_type": task, "complexity": level, "level": f"L{level}" if level else "other",
+        "ambiguity": ambiguity,
+        "needs_schema_search": flag("needs_schema_search", "needs_schema_search", level == 3),
+        "needs_metric_lookup": flag("needs_metric_lookup", "needs_metric_lookup", level == 3),
+        "needs_sql_review": flag("need_review", "needs_sql_review", level >= 2),
+        "needs_python": python_task != "none",
+        "needs_drilldown": flag("need_drilldown", "needs_drilldown", level == 3),
+        "needs_visualization": flag("need_chart", "needs_visualization", level >= 2 and python_task in {"none", "numeric_profile"}),
+        "needs_attribution": flag("need_attribution", "needs_attribution", level == 3),
+    }
+    plan["python_task"] = python_task if level else "none"
+    plan["follow_up_action"] = "python_analysis" if plan["python_task"] != "none" else None
+    if level >= 2:
+        plan["needs_sql_review"] = True
+    if level == 3:
+        plan["needs_schema_search"] = True
+        plan["needs_drilldown"] = True
+        plan["needs_attribution"] = True
+    if level == 0:
+        for key in tuple(plan):
+            if key.startswith("needs_"):
+                plan[key] = False
+    configured_cap = max(0, min(max_depth, 5))
+    requested_depth = data.get("max_depth")
+    if not isinstance(requested_depth, int) or isinstance(requested_depth, bool):
+        requested_depth = 3
+    plan["max_depth"] = min(max(1, requested_depth), configured_cap) if level == 3 else 0
+    requested_calls = data.get("max_tool_calls")
+    if isinstance(requested_calls, int) and not isinstance(requested_calls, bool):
+        budget = max(2, min(requested_calls, 20))
+    else:
+        budget = {0: 0, 1: 2, 2: 4, 3: 12}[level]
+    if plan["needs_drilldown"] and plan["max_depth"]:
+        budget = max(budget, 4)
+    plan["max_tool_calls"] = budget
+    plan["need_review"] = plan["needs_sql_review"]
+    plan["need_drilldown"] = plan["needs_drilldown"]
+    plan["need_chart"] = plan["needs_visualization"]
+    plan["need_attribution"] = plan["needs_attribution"]
+    plan["sql_action"] = (
+        "direct_answer" if level == 0 else
+        "retrieve_schema" if plan["needs_schema_search"] else
+        "lookup_metric" if plan["needs_metric_lookup"] else
+        "generate_sql"
+    )
+    plan["next_action"] = (
+        "check_tool_inputs" if plan["python_task"] in {
+            "group_significance_test", "correlation_regression", "unsupported"
+        } else plan["sql_action"]
+    )
+    return plan

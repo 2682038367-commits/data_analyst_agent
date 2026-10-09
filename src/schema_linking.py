@@ -17,127 +17,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Sequence
 
+from . import config
 from .config import DB_PATH
+from .semantic.loader import load_semantic_config
+from .semantic.models import SemanticLayer
+from .semantic.resolver import render_semantic_context, resolve_semantic
 from .db import get_connection
 
 
-CATALOG_VERSION = 2
+CATALOG_VERSION = 3
 MAX_ENUM_VALUES = 20
 
-# This small business glossary enriches the demo database. Unknown databases
-# still work through identifiers, comments/DDL, values, and FK metadata.
-TABLE_SEMANTICS: Dict[str, Dict[str, Any]] = {
-    "customers": {
-        "description": "客户基础信息",
-        "synonyms": ["客户", "用户", "会员", "消费者", "买家", "客群"],
-    },
-    "orders": {
-        "description": "订单主表",
-        "synonyms": ["订单", "交易", "下单", "购买", "成交"],
-    },
-    "order_items": {
-        "description": "订单商品明细",
-        "synonyms": ["订单明细", "商品明细", "销售明细", "购买明细"],
-    },
-    "products": {
-        "description": "商品基础信息",
-        "synonyms": ["商品", "产品", "品类", "SKU"],
-    },
-}
-
-COLUMN_SEMANTICS: Dict[str, Dict[str, Any]] = {
-    "customers.customer_id": {"description": "客户唯一标识", "synonyms": ["客户ID", "用户ID"]},
-    "customers.name": {"description": "客户姓名", "synonyms": ["客户名称", "用户姓名"]},
-    "customers.email": {"description": "客户邮箱", "synonyms": ["邮箱", "电子邮件"]},
-    "customers.city": {"description": "客户所在城市", "synonyms": ["城市", "地区", "所在城市"]},
-    "customers.segment": {"description": "客户类型", "synonyms": ["客户类型", "客户分群", "个人客户", "企业客户"]},
-    "customers.signup_date": {"description": "客户注册日期", "synonyms": ["注册时间", "注册日期", "加入时间"]},
-    "orders.order_id": {"description": "订单唯一标识", "synonyms": ["订单ID", "订单号"]},
-    "orders.customer_id": {"description": "下单客户标识", "synonyms": ["客户ID", "用户ID"]},
-    "orders.order_date": {"description": "订单日期", "synonyms": ["下单时间", "购买日期", "交易日期"]},
-    "orders.status": {"description": "订单状态", "synonyms": ["状态", "支付状态", "完成状态"]},
-    "orders.channel": {"description": "订单渠道", "synonyms": ["渠道", "销售渠道", "下单渠道", "来源"]},
-    "order_items.order_item_id": {"description": "订单明细唯一标识", "synonyms": ["明细ID"]},
-    "order_items.order_id": {"description": "所属订单标识", "synonyms": ["订单ID", "订单号"]},
-    "order_items.product_id": {"description": "商品标识", "synonyms": ["商品ID", "产品ID"]},
-    "order_items.quantity": {"description": "购买数量", "synonyms": ["数量", "件数", "销量"]},
-    "order_items.unit_price": {"description": "成交单价", "synonyms": ["单价", "成交价", "售价"]},
-    "products.product_id": {"description": "商品唯一标识", "synonyms": ["商品ID", "产品ID"]},
-    "products.name": {"description": "商品名称", "synonyms": ["商品名", "产品名"]},
-    "products.category": {"description": "商品品类", "synonyms": ["品类", "类别", "商品分类"]},
-    "products.price": {"description": "商品标价", "synonyms": ["标价", "售价"]},
-    "products.cost": {"description": "商品单位成本", "synonyms": ["成本", "单位成本"]},
-}
-
-METRIC_DEFINITIONS: List[Dict[str, Any]] = [
-    {
-        "name": "销售额",
-        "synonyms": ["销售额", "营收", "收入", "成交额", "流水", "GMV", "消费金额", "消费"],
-        "formula": "SUM(order_items.quantity * order_items.unit_price)",
-        "required_columns": [
-            "orders.order_id", "orders.status", "order_items.order_id",
-            "order_items.quantity", "order_items.unit_price",
-        ],
-        "default_filters": ["orders.status = '已完成'"],
-    },
-    {
-        "name": "利润",
-        "synonyms": ["利润", "毛利", "盈利"],
-        "formula": "SUM(order_items.quantity * (order_items.unit_price - products.cost))",
-        "required_columns": [
-            "orders.order_id", "orders.status", "order_items.order_id",
-            "order_items.product_id", "order_items.quantity",
-            "order_items.unit_price", "products.product_id", "products.cost",
-        ],
-        "default_filters": ["orders.status = '已完成'"],
-    },
-    {
-        "name": "订单数",
-        "synonyms": ["订单数", "订单量", "交易笔数", "成交订单"],
-        "formula": "COUNT(DISTINCT orders.order_id)",
-        "required_columns": ["orders.order_id"],
-        "default_filters": [],
-    },
-    {
-        "name": "客户数",
-        "synonyms": ["客户数", "用户数", "人数", "购买客户数"],
-        "formula": "COUNT(DISTINCT orders.customer_id)",
-        "required_columns": ["orders.customer_id"],
-        "default_filters": [],
-    },
-    {
-        "name": "付费客户数",
-        "synonyms": ["付费客户", "购买客户", "成交客户", "去重付费客户"],
-        "formula": "COUNT(DISTINCT orders.customer_id)",
-        "required_columns": [
-            "orders.customer_id", "orders.order_date", "orders.status",
-        ],
-        "default_filters": ["orders.status = '已完成'"],
-    },
-    {
-        "name": "商品销量",
-        "synonyms": ["销量", "售出", "销售数量", "售出件数", "销售件数"],
-        "formula": "SUM(order_items.quantity)",
-        "required_columns": [
-            "orders.order_id", "orders.order_date", "orders.status",
-            "order_items.order_id", "order_items.quantity",
-        ],
-        "default_filters": ["orders.status = '已完成'"],
-    },
-    {
-        "name": "客单价",
-        "synonyms": ["客单价", "平均订单金额", "平均每单金额", "平均消费"],
-        "formula": (
-            "SUM(order_items.quantity * order_items.unit_price) / "
-            "COUNT(DISTINCT orders.order_id)"
-        ),
-        "required_columns": [
-            "orders.order_id", "orders.status", "order_items.order_id",
-            "order_items.quantity", "order_items.unit_price",
-        ],
-        "default_filters": ["orders.status = '已完成'"],
-    },
-]
 
 SENSITIVE_COLUMN_RE = re.compile(
     r"email|e_mail|phone|mobile|address|id_card|identity|password|token|secret|"
@@ -159,12 +49,6 @@ def _identifier_terms(value: str) -> List[str]:
     terms = [raw, raw.replace("_", " "), raw.replace("_", "")]
     terms.extend(part for part in raw.split("_") if len(part) > 1)
     return list(dict.fromkeys(terms))
-
-
-def _semantic_entry(table: str, column: str | None = None) -> Dict[str, Any]:
-    if column is None:
-        return TABLE_SEMANTICS.get(table, {})
-    return COLUMN_SEMANTICS.get(f"{table}.{column}", {})
 
 
 def _column_kind(declared_type: str) -> str:
@@ -236,7 +120,6 @@ def build_schema_catalog(
             for row in column_rows:
                 name = str(row[1])
                 declared_type = str(row[2] or "")
-                semantic = _semantic_entry(table, name)
                 columns.append({
                     "name": name,
                     "qualified_name": f"{table}.{name}",
@@ -245,8 +128,8 @@ def build_schema_catalog(
                     "not_null": bool(row[3]),
                     "default": row[4],
                     "primary_key": bool(row[5]),
-                    "description": str(semantic.get("description") or ""),
-                    "synonyms": list(semantic.get("synonyms") or []),
+                    "description": "",
+                    "synonyms": [],
                     "sample_values": _profile_enum_values(
                         connection, table, name, declared_type, max_enum_values
                     ),
@@ -258,11 +141,10 @@ def build_schema_catalog(
                     "to_table": str(row[2]),
                     "to_column": str(row[4]),
                 })
-            table_semantic = _semantic_entry(table)
             tables.append({
                 "name": table,
-                "description": str(table_semantic.get("description") or ""),
-                "synonyms": list(table_semantic.get("synonyms") or []),
+                "description": "",
+                "synonyms": [],
                 "ddl": ddl,
                 "columns": columns,
             })
@@ -280,7 +162,6 @@ def build_schema_catalog(
             "generated_at": datetime.now(timezone.utc).isoformat(),
             "tables": tables,
             "foreign_keys": foreign_keys,
-            "metrics": [dict(metric) for metric in METRIC_DEFINITIONS],
         }
     finally:
         connection.close()
@@ -433,18 +314,39 @@ def _expand_join_paths(
     return expanded, joins
 
 
+_AUTO_SEMANTIC = object()
+
+
+def active_semantic_layer() -> SemanticLayer | None:
+    """Read the configured business semantics; None means pure schema mode."""
+    path = config.SEMANTIC_CONFIG_PATH
+    return load_semantic_config(path) if path is not None else None
+
+
+def resolve_question_semantics(
+    question: str, db_path: Path | str = DB_PATH, *,
+    catalog: Mapping[str, Any] | None = None,
+    semantic_layer: SemanticLayer | None | object = _AUTO_SEMANTIC,
+) -> Dict[str, Any]:
+    materialized = catalog if catalog is not None else load_or_build_schema_catalog(db_path)
+    layer = active_semantic_layer() if semantic_layer is _AUTO_SEMANTIC else semantic_layer
+    return resolve_semantic(question, materialized, layer)
+
+
 def link_schema(
     question: str,
     catalog: Mapping[str, Any],
     *,
     max_columns: int = 24,
     expand_neighbors: bool = False,
+    semantic_layer: SemanticLayer | None | object = _AUTO_SEMANTIC,
 ) -> Dict[str, Any]:
     """Link a question to schema elements and the join paths between them."""
     normalized_question = _normalize(question)
     column_candidates: List[Dict[str, Any]] = []
     table_scores: Dict[str, float] = {}
     value_links: List[Dict[str, Any]] = []
+    semantic = resolve_question_semantics(question, catalog=catalog, semantic_layer=semantic_layer)
 
     for table in catalog.get("tables") or []:
         table_name = str(table["name"])
@@ -476,27 +378,27 @@ def link_schema(
                     "reason": f"字段值匹配：{value}",
                 })
 
-    metric_links: List[Dict[str, Any]] = []
+    metric_links = list(semantic["matched_metrics"])
     required_columns: List[str] = []
-    available_columns = _column_lookup(catalog)
-    for metric in catalog.get("metrics") or []:
-        matched = [
-            str(alias) for alias in metric.get("synonyms") or []
-            if len(_normalize(alias)) >= 2 and _normalize(alias) in normalized_question
-        ]
-        if not matched:
-            continue
-        metric_columns = [str(value) for value in metric.get("required_columns") or []]
-        if any(column not in available_columns for column in metric_columns):
-            continue
-        metric_links.append({
-            "name": metric["name"],
-            "mention": max(matched, key=len),
-            "formula": metric["formula"],
-            "default_filters": list(metric.get("default_filters") or []),
-            "required_columns": metric_columns,
+    for item in semantic["matched_tables"]:
+        table_scores[item["name"]] = max(table_scores.get(item["name"], 0), 2.3)
+    for item in semantic["matched_fields"]:
+        column_candidates.append({
+            "name": item["name"], "score": 2.4,
+            "reason": f"业务字段别名匹配：{item['mention']}",
         })
-        required_columns.extend(metric_columns)
+        table = item["name"].split(".", 1)[0]
+        table_scores[table] = max(table_scores.get(table, 0), 2.4)
+    for item in semantic["matched_dimensions"]:
+        required_columns.append(item["field"])
+        column_candidates.append({
+            "name": item["field"], "score": 2.6,
+            "reason": f"业务维度匹配：{item['id']}",
+        })
+    for item in semantic["matched_business_rules"]:
+        required_columns.extend(item["required_columns"])
+    for item in metric_links:
+        required_columns.extend(item["required_columns"])
 
     # Keep the best explanation when a column matched through several routes.
     best_columns: Dict[str, Dict[str, Any]] = {}
@@ -545,6 +447,10 @@ def link_schema(
         "columns": linked_columns,
         "value_links": value_links,
         "metric_links": metric_links,
+        "dimension_links": semantic["matched_dimensions"],
+        "business_rule_links": semantic["matched_business_rules"],
+        "semantic_links": semantic,
+        "semantic_warnings": semantic["warnings"],
         "join_paths": join_paths,
         "fallback_all_tables": fallback,
         "expanded_for_analysis": expand_neighbors and not fallback,
@@ -594,12 +500,10 @@ def render_linked_schema(
         for item in links["value_links"]:
             lines.append(f"- {item['mention']} -> {item['column']} = {item['value']!r}")
         lines.append("")
-    if links.get("metric_links"):
-        lines.append("## 业务指标")
-        for metric in links["metric_links"]:
-            lines.append(f"- {metric['mention']} -> {metric['name']}: {metric['formula']}")
-            for condition in metric.get("default_filters") or []:
-                lines.append(f"  默认口径: {condition}")
+    semantic_text = render_semantic_context(links.get("semantic_links") or {})
+    if semantic_text:
+        lines.append("## 业务指标与规则")
+        lines.extend(semantic_text.splitlines())
         lines.append("")
     if links.get("fallback_all_tables"):
         lines.append("说明：未找到高置信度链接，已回退到全部可用表。")
@@ -612,13 +516,14 @@ def link_question_to_schema(
     *,
     catalog: Mapping[str, Any] | None = None,
     expand_neighbors: bool = False,
+    semantic_layer: SemanticLayer | None | object = _AUTO_SEMANTIC,
 ) -> tuple[Dict[str, Any], Dict[str, Any], str]:
     """Convenience entry point returning catalog, structured links, and prompt text."""
     materialized_catalog = (
         dict(catalog) if catalog is not None else load_or_build_schema_catalog(db_path)
     )
     links = link_schema(
-        question, materialized_catalog, expand_neighbors=expand_neighbors
+        question, materialized_catalog, expand_neighbors=expand_neighbors, semantic_layer=semantic_layer
     )
     return materialized_catalog, links, render_linked_schema(materialized_catalog, links)
 

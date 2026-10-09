@@ -6,43 +6,64 @@
 
 ## 核心工作流
 
-~~~
-用户问题 → 意图识别 → Schema Linking → 问题分类与分析计划
-                                          ↓
-                              计划第一步 → SQL Reviewer → 执行 → Result Validator
-                              ↑                         │
-                              └──── 异常修复重试 ──────┘
-                                                        ↓
-                                               Analyzer 判断证据是否足够
-                                                        │
-                              ┌──── 需要深挖 ───────────┤
-                              │                         │ 证据足够
-                              ↓                         ↓
-                       自动提出下一问题          多轮证据归因总结
-                              │                         ↓
-                              └→ SQL → 审查 → 执行     可视化 → 回答
-                                      （最多 N 轮）
-~~~
+入口 Planner 输出 `complexity: 1|2|3`，由确定性规则标准化为安全的 L1/L2/L3 路径。每个动作结束后统一回到 `policy` 节点：Policy 读取最新状态，写入 `next_action`，再由同一条条件边派发到 SQL、Schema、指标口径、Python、可视化或结束动作。模型不能直接跳过 SQL 安全检查和预算守卫；无效规划默认走 L3 安全路径。
+
+| 等级 | 典型问题 | 实际执行路径 |
+|---|---|---|
+| L1 查询 | 2024 年订单数是多少？ | Planner → SQL → Risk Scorer → Execute → Answer |
+| L2 分析 | 2024 年各月销售额趋势怎么样？ | Planner → SQL → Risk Scorer → 按风险审查 → Execute → Result Validator → Chart → Analysis |
+| L3 诊断 | 为什么 7 月销售额比 6 月下降？ | Planner → Schema/指标口径 → 分析计划 → SQL/风险路由/质检 → 有界下钻 → 归因校验 → Chart → Summary |
+
+L3 的 `max_depth` 默认 3，且不超过环境变量 `MAX_ANALYSIS_DEPTH`；每轮依据实际结果决定是否继续，`max_tool_calls` 同时限制 SQL 生成与执行次数。L1 不做 Schema Linking，但会读取简短 DDL 元数据。所有等级在执行 SQL 前**始终**进行确定性的只读安全校验和 `EXPLAIN` 编译校验；L2/L3 进行结果合理性检查；LLM SQL 语义审查由 SQL 风险分数决定。图表开关关闭时会直接进入分析，L1 单行结果不调用图表节点。
+
+Policy 的决策轨迹保存在 `policy_trace`；实际动作、工具调用和 SQL 尝试分别保存在 `attempted_actions`、`tool_history`、`sql_history`。`next_action` 是本轮真实路由状态，而不是只展示在 JSON 中的建议。L1 仍只有一次 SQL 生成与执行，不会额外调用 Analyzer；Policy 节点本身是本地确定性判断，不增加 LLM 请求。
+
+`confidence` 是 0～0.99 的**证据充分度启发式分数**，由有效证据轮数、质检通过、独立问题覆盖、Analyzer 的充分性判断与下一问信息增益加分，并因失败、空结果或截断扣分；`confidence_detail` 记录各项贡献。它不是统计置信概率，也不能单独证明因果结论。Policy 在证据充分度达到 0.85 且下一问收益低或预算紧张时停止；证据不足且至少还能完成一次 SQL 生成与执行时继续。`previous_failures` 记录审查、执行和质检反馈；重复同一错误会提前止损。Analyzer 只提出下一问，Policy 批准后 `prepare_followup` 才会修改状态并生成 SQL。
+
+## Tool Router：SQL 取数，Python 做检验
+
+Planner 对需要统计推断的问题输出 `python_task` 和 `follow_up_action: "python_analysis"`。实际路径先走 `check_tool_inputs` 检查源字段，再由 SQL 返回规定粒度的数据，Result Validator 通过后才进入固定的 Python 工具。不会执行模型生成的 Python 代码。
+
+- “不同渠道的客单价差异显著吗？”：SQL 返回每个已完成订单的 `order_id, channel, order_amount`；Python 对订单级样本执行可复现的置换单因素 ANOVA、置换 Kruskal–Wallis，并提供最高/最低均值渠道差异的探索性 bootstrap 95% 区间。渠道汇总均值或重复订单号会反馈给 SQL 节点限次修复；每组少于 5 笔则停止并说明样本不足。
+- “广告投入和销售额有没有关系？”：先检查是否存在 `ad_spend` 和日期字段。若有，SQL 分别按日聚合投入和销售额并配对，Python 计算 Pearson 相关、简单回归、置换 p 值和 bootstrap 斜率区间；至少需要 10 个不同日期。当前示例库没有 `ad_spend`，会在 SQL 生成前明确报告缺失，不会臆造投入数据。
+
+统计工具固定随机种子（999 次置换/重采样）。检验基于观测样本，相关不等于因果；渠道最高/最低组是事后选出的，区间只作探索性描述。统计结果和限制在界面与命令行中可审计，最终 LLM 只负责解释这些结果。
+
+## SQL 风险路由
+
+每条候选 SQL 生成后由确定性 `assess_sql_risk` 节点评分，并保存命中特征和每次重试的风险历史。JOIN +2、COUNT +1、用户数未使用 `COUNT(DISTINCT ...)` +2、至少三表 +2、比率 +2、cohort/留存 +3；窗口函数、复杂日期表达式和诊断场景也加分。
+
+| 风险分数 | 执行路径 |
+|---|---|
+| 0～1 | 跳过 LLM SQL Reviewer；确定性安全检查和 `EXPLAIN` 后执行 |
+| 2～4 | LLM SQL Reviewer → 执行 → 常规 Result Validator |
+| 5+ | LLM SQL Reviewer → 执行 → 强化 Result Validator |
+
+强化质检除常规规则外，还检查高风险指标列全部为 NULL、明确标为小数的比例超出 [0,1]，并要求模型重点复核 JOIN 膨胀、去重、比率分母和 cohort 窗口。风险规则是审查资源分配启发式，不保证低风险 SQL 的业务语义一定正确；安全与编译检查始终强制执行。
+
+
+
 SQL 审查分三层：
 
 1. **安全校验**（确定性）：只允许单条 `SELECT`，禁止写操作
 2. **编译校验**（确定性）：用 `EXPLAIN` 验证语法 / 表名 / 列名，不真正执行
 3. **语义审查**（LLM · SQL Reviewer）：检查 COUNT vs COUNT(DISTINCT)、JOIN 数据膨胀、聚合粒度、时间窗口、NULL 处理、分母定义、GROUP BY 遗漏等 9 类问题
 
-执行后还有一道两层 **Result Validator**：先用确定性规则检查空结果、异常行数、比率/留存率范围、负金额、总量与分组加总、重复记录，再由 LLM 结合问题复核结果粒度、时间窗口与业务量级。发现异常时会把结构化报告反馈给 SQL 生成节点自动修复，并保留每次异常 SQL 的回溯历史。
+复杂路径执行后还有一道两层 **Result Validator**：先用确定性规则检查空结果、异常行数、比率/留存率范围、负金额、总量与分组加总、重复记录，再由 LLM 结合问题复核结果粒度、时间窗口与业务量级。发现异常时会把结构化报告反馈给 SQL 生成节点自动修复，并保留每次异常 SQL 的回溯历史。
 
-工作流先由 create_analysis_plan 将问题分类并生成有序查询步骤。每轮结果通过质检后，plan_analysis 先判断证据是否足够；不足时让 Analyzer 给出最多 3 个候选下钻问题及 1～5 的相对信息增益，选择分数最高且不重复、字段可用的方向。新证据可使原计划步骤被改选或提前停止。信息增益是模型给出的相对优先级，不是统计学估计；最终结论仍需由实际 SQL 结果支撑。后续查询失败时，用已取得的证据降级总结。
+需要下钻时，`create_analysis_plan` 只确定首轮核心指标查询，不预排后续 SQL。每轮 SQL 通过质检后，`observe_result` 将问题、SQL 和结果保存为 Observation，`plan_analysis` 再基于完整证据链判断是否足够，并从最多 3 个候选中选出信息增益最高且可执行的一项。执行新查询后再次观察、再次规划，形成有界的 Plan → Act → Observe → Re-plan 循环。例如订单数降幅明显大于客单价时，下一轮优先拆订单数；若证据已经足够则停止。信息增益是模型的相对优先级，不是统计学估计；结论仍需由实际 SQL 结果支撑。后续查询失败时，用已有证据降级总结。
 
 ## 特性
 
 - ✅ 默认 GLM 主模型、DeepSeek 运行时故障切换；仅配置一方 Key 时仍可运行
 - ✅ Schema Linking：自动构建 Catalog，链接表、字段、枚举值、业务指标和外键 JOIN 路径
 - ✅ 完整的 Agent workflow（不是把 prompt 一次性丢给 LLM）
-- ✅ 查询前分析规划：先分类、确定指标口径和拆解路径，再执行第一条 SQL
+- ✅ 三级动态推理深度：L1 直答、L2 单轮分析、L3 有界归因下钻
 - ✅ 自主归因分析：从核心指标出发，自动拆指标、提出下一问题并继续查询
 - ✅ 多轮证据链：每轮问题、SQL、结果、候选取舍与 Analyzer 决策均可审计
 - ✅ 防失控机制：去重追问、拦截缺字段候选、默认最多深挖 3 轮（可配置 0～5），后续失败时用已有证据降级总结
-- ✅ SQL 语义审查：执行前发现「COUNT 该去重却没用 DISTINCT」等业务口径错误
+- ✅ Tool Router：按需将订单级/日级 SQL 数据交给受控 Python 统计工具，缺字段时提前停止
+- ✅ 风险驱动的 SQL 语义审查：低风险跳过 LLM Reviewer，中高风险按需复核
 - ✅ SQL 安全校验 + 编译校验：只允许单条 `SELECT`，表 / 列 / 语法错误确定性拦截
 - ✅ 执行结果质检：成功执行后再次校验结果合理性
 - ✅ 结果异常可追溯：保留异常类型、异常值、对应 SQL 和重试轮次
@@ -61,13 +82,25 @@ python -m src.schema_linking --db data/ecommerce.db --rebuild
 
 在线查询阶段会把自然语言链接为结构化结果：
 
-- 表与字段：字段名、描述和同义词混合匹配
+- 表与字段：真实名称来自 Schema Catalog；业务别名/描述来自可替换的 Semantic Layer
 - 字段值：例如“上海”链接到 `customers.city = '上海'`
 - 业务指标：例如“客单价”链接到统一公式和默认订单状态口径
 - JOIN 路径：根据真实外键图补齐中间表和关联键
 - 安全回退：没有高置信度链接时返回全部可用表，避免因召回遗漏导致 SQL 无法生成
 
-每次 Analyzer 产生新的下钻问题后都会重新执行 Linking，并保留 `schema_link_history` 供审计。邮箱、手机号、地址等疑似敏感字段不会采样原始值。当前演示库使用内置中文业务词典；接入新业务库时可在 `src/schema_linking.py` 扩展表/字段同义词和指标定义。
+每次 Analyzer 产生新的下钻问题后都会重新执行 Linking，并保留 `schema_link_history` 供审计。邮箱、手机号、地址等疑似敏感字段不会采样原始值。业务语义不再写死于 `src/schema_linking.py`，由独立 YAML 配置提供。
+
+## Semantic Layer 与跨业务库迁移
+
+`src/schema_linking.py` 的 Catalog 只发现数据库结构、低基数值及外键；`src/semantic/` 加载并解析指标、维度、业务规则、表/字段别名。Linking 将两者合并，SQL Generator 和风险触发的 SQL Reviewer 都会收到同一份匹配口径（公式、默认过滤、粒度、规则），不把配置中不存在的字段当成真实 schema。派生指标支持引用其他指标，如 `aov = gmv / paid_order_count`。
+
+默认配置是 `semantic_configs/ecommerce.yaml`。迁移到新库时：
+
+1. 设置 `.env` 的 `DB_PATH`，构建/刷新真实 Schema Catalog。
+2. 复制 `semantic_configs/game_example.yaml` 作为模板，填写该库真实的表/字段别名、指标公式、维度和业务规则；将 `SEMANTIC_CONFIG_PATH` 指向新 YAML（相对项目根目录或绝对路径）。
+3. 用 `load_semantic_config(path, catalog=build_schema_catalog(db_path), strict_schema=True)` 检查引用。缺失字段或表会抛出明确错误；非严格模式给出 warning 并在匹配时跳过不可用指标。
+
+设 `SEMANTIC_CONFIG_PATH=none` 可禁用语义配置：系统仍发现真实 schema、采样值并生成 SQL，但不提供受治理的业务指标。配置文件不存在会明确报错，不会静默使用错误业务口径。示例游戏配置只是迁移范例，需和实际游戏库的表/字段对应。现有 Python 显著性/相关性工具仍有电商示例列契约，`workflow_planner.py` 中保留了对应自然语言触发词；它们不是 Semantic Layer 指标定义，跨域使用统计工具时需要另行适配。
 
 ## Evaluation
 
@@ -178,6 +211,7 @@ data_analyst_agent/
 ├── cli.py              # 命令行入口
 ├── requirements.txt
 ├── evals/              # 50 题 benchmark、运行器和对比报告工具
+├── semantic_configs/  # 各业务域可替换的 YAML 指标、维度、业务规则
 ├── .env.example
 ├── data/               # SQLite 数据库（自动生成）
 └── src/
@@ -186,7 +220,8 @@ data_analyst_agent/
     ├── prompts.py      # 各节点提示词
     ├── analysis_workflow.py # 自主分析循环、证据快照与防重复逻辑
     ├── result_validator.py  # 查询结果确定性合理性检查
-    ├── schema_linking.py    # Catalog、字段/值链接、业务指标与外键路径补全
+    ├── schema_linking.py    # 纯 Catalog、字段/值链接和外键路径补全
+    ├── semantic/        # 配置模型、加载校验与语义匹配
     ├── db.py           # SQLite + 示例数据 + schema 内省
     ├── graph.py        # LangGraph 工作流
     └── viz.py          # 图表生成
@@ -194,7 +229,7 @@ data_analyst_agent/
 
 ## 换用你自己的数据
 
-1. 把数据导入 SQLite（或直接替换 `src/db.py` 里的建表 / 灌数逻辑）。
+1. 准备一个已存在的 SQLite 业务数据库；应用不会在自定义库中创建电商示例表。
 2. 修改 `.env` 里的 `DB_PATH` 指向你的数据库。
 3. 执行 `python -m src.schema_linking --db 你的数据库路径 --rebuild` 构建 Catalog。
-4. 在 `src/schema_linking.py` 中补充业务表/字段同义词与指标定义；未知表仍可通过元数据、字段名、字段值和外键自动参与 Linking。
+4. 复制并编辑 `semantic_configs/ecommerce.yaml` 或 `game_example.yaml`，设置 `SEMANTIC_CONFIG_PATH`；若无业务口径，设为 `none` 进入纯 Schema 模式。未知表仍可通过元数据、字段名、字段值和外键参与 Linking。

@@ -16,6 +16,7 @@ from src.analysis_workflow import (
     needs_broad_schema,
     normalize_analysis_plan,
     snapshot_evidence,
+    evidence_sufficiency,
 )
 
 
@@ -53,11 +54,11 @@ class AnalysisWorkflowTests(unittest.TestCase):
             raw, question="为什么本周 GMV 下滑", max_followups=2
         )
         self.assertEqual(plan["question_type"], "attribution_analysis")
-        self.assertEqual(len(plan["steps"]), 3)
+        self.assertEqual(len(plan["steps"]), 1)
         self.assertEqual(plan["steps"][0]["question"], "对比本周与上周 GMV")
         updated = complete_plan_step(plan["steps"], "对比本周与上周 GMV")
         self.assertEqual(updated[0]["status"], "completed")
-        self.assertEqual(next_plan_step(updated)["question"], "对比两周订单数和客单价")
+        self.assertIsNone(next_plan_step(updated))
 
     def test_missing_event_data_removes_unanswerable_funnel_steps(self) -> None:
         plan = normalize_initial_plan(
@@ -86,7 +87,7 @@ class AnalysisWorkflowTests(unittest.TestCase):
         )
         self.assertEqual(
             unsupported_only["steps"][0]["question"],
-            "按订单状态统计订单数（已完成、待支付、已取消）",
+            "统计当前数据集中可观测记录的数量",
         )
         self.assertEqual(
             normalize_initial_plan(None, question="为什么 GMV 下滑", max_followups=2)[
@@ -125,12 +126,11 @@ class AnalysisWorkflowTests(unittest.TestCase):
              "candidates": [{"question": "无关追问", "information_gain": 5}]},
             original_question="总销售额", evidence=[{"question": "总销售额"}],
             depth=0, max_depth=3,
-            pending_step={"question": "按品类继续拆解"},
         )
         self.assertFalse(decision["needs_followup"])
         self.assertEqual(decision["analysis_type"], "sufficient")
 
-    def test_duplicate_candidates_fall_back_to_valid_plan(self) -> None:
+    def test_invalid_candidates_stop_instead_of_running_old_plan(self) -> None:
         decision = choose_drilldown(
             {"answer_sufficient": False, "candidates": [
                 {"question": "整体 GMV", "information_gain": 5},
@@ -140,10 +140,9 @@ class AnalysisWorkflowTests(unittest.TestCase):
             evidence=[{"question": "整体 GMV"}],
             depth=0, max_depth=3,
             schema="orders(order_id, channel)",
-            pending_step={"question": "按渠道分析 GMV", "purpose": "定位渠道"},
         )
-        self.assertEqual(decision["followup_question"], "按渠道分析 GMV")
-        self.assertEqual(len(decision["considered_candidates"]), 3)
+        self.assertFalse(decision["needs_followup"])
+        self.assertEqual(len(decision["considered_candidates"]), 2)
         self.assertEqual(
             unsupported_followup_reason("按设备分析 GMV", "orders(order_id, channel)"),
             "schema 缺少设备或终端字段",
@@ -244,7 +243,7 @@ class AnalysisWorkflowTests(unittest.TestCase):
         self.assertEqual(parsed[0]["rows"], [{"值": 1}])
 
 
-    def test_graph_executes_planned_steps_in_order(self) -> None:
+    def test_graph_does_not_execute_stale_initial_steps(self) -> None:
         import sqlite3
         from types import SimpleNamespace
         from unittest.mock import patch
@@ -311,16 +310,16 @@ class AnalysisWorkflowTests(unittest.TestCase):
             state = dict(default_state("为什么 2024 年 GMV 变化？"))
             executed = []
             for chunk in graph.build_graph().stream(
-                state, stream_mode="updates", config={"recursion_limit": 80}
+                state, stream_mode="updates", config={"recursion_limit": 180}
             ):
                 for node, update in chunk.items():
                     executed.append(node)
                     state.update(update)
 
         self.assertLess(executed.index("create_analysis_plan"), executed.index("generate_sql"))
-        self.assertEqual([item["status"] for item in state["plan_steps"]], ["completed", "completed"])
-        self.assertEqual(len(state["analysis_evidence"]), 2)
-        self.assertEqual(state["analysis_evidence"][1]["question"], "按渠道比较两年 GMV")
+        self.assertEqual([item["status"] for item in state["plan_steps"]], ["completed"])
+        self.assertEqual(len(state["analysis_evidence"]), 1)
+        self.assertEqual(executed.count("generate_sql"), 1)
 
 
     def test_graph_replans_from_evidence_across_three_queries(self) -> None:
@@ -347,17 +346,18 @@ class AnalysisWorkflowTests(unittest.TestCase):
                     }, ensure_ascii=False)
                 elif "SQL 专家" in system:
                     if "当前这一轮需要回答的问题：拆解订单数与客单价" in user:
-                        content = "SELECT 90 AS order_count, 8 AS average_amount"
-                    elif "当前这一轮需要回答的问题：按渠道比较 GMV" in user:
-                        content = "SELECT '广告' AS channel, 72 AS gmv"
+                        content = "SELECT 100 AS previous_orders, 83 AS current_orders, 10 AS previous_aov, 9.9 AS current_aov"
+                    elif "当前这一轮需要回答的问题：按渠道比较订单数" in user:
+                        content = "SELECT '线上' AS channel, 70 AS previous_orders, 48 AS current_orders"
                     else:
-                        content = "SELECT 100 AS previous_gmv, 72 AS current_gmv"
+                        content = "SELECT 100 AS previous_gmv, 82 AS current_gmv"
                 elif "SQL 审查员" in system:
                     content = '{"approved":true,"issues":[]}'
                 elif "执行结果的质检员" in system:
                     content = '{"ok":true,"issues":[]}'
                 elif "自主数据分析师中的 Analyzer" in system:
                     if "当前深挖轮数：0/" in user:
+                        assert '"current_gmv": 82' in user
                         content = json.dumps({
                             "answer_sufficient": False,
                             "candidates": [
@@ -368,10 +368,13 @@ class AnalysisWorkflowTests(unittest.TestCase):
                             ],
                         }, ensure_ascii=False)
                     elif "当前深挖轮数：1/" in user:
+                        assert '"current_orders": 83' in user
+                        assert '"current_aov": 9.9' in user
                         content = json.dumps({
                             "answer_sufficient": False,
                             "candidates": [
-                                {"question": "按渠道比较 GMV",
+                                {"question": "继续拆解客单价", "information_gain": 1},
+                                {"question": "按渠道比较订单数",
                                  "information_gain": 5, "required_columns": ["channel"]},
                             ],
                         }, ensure_ascii=False)
@@ -380,7 +383,7 @@ class AnalysisWorkflowTests(unittest.TestCase):
                 elif "数据可视化专家" in system:
                     content = '{"should_chart":false}'
                 else:
-                    content = "GMV 下降与订单数变化及广告渠道有关。"
+                    content = "GMV 下降主要来自订单数减少，线上渠道贡献最大。"
                 return SimpleNamespace(content=content)
 
         def connection():
@@ -405,20 +408,76 @@ class AnalysisWorkflowTests(unittest.TestCase):
             state = dict(default_state("为什么 GMV 下滑？"))
             nodes = []
             for chunk in graph.build_graph().stream(
-                state, stream_mode="updates", config={"recursion_limit": 80}
+                state, stream_mode="updates", config={"recursion_limit": 180}
             ):
                 for node, update in chunk.items():
                     nodes.append(node)
                     state.update(update)
 
         self.assertEqual(nodes.count("generate_sql"), 3)
+        self.assertEqual(nodes.count("observe_result"), 3)
+        self.assertEqual(nodes.count("plan_analysis"), 3)
+        self.assertEqual(
+            [item["next_action"] for item in state["policy_trace"]
+             if item["after"] == "plan_analysis"],
+            ["prepare_followup", "prepare_followup", "attribute"],
+        )
+        self.assertEqual(
+            [item["next_action"] for item in state["policy_trace"]
+             if item["after"] == "observe_result"],
+            ["plan_analysis"] * 3,
+        )
+        self.assertEqual(len(state["initial_plan"]["steps"]), 1)
         self.assertEqual(
             [item["question"] for item in state["analysis_evidence"]],
-            ["比较两期 GMV", "拆解订单数与客单价", "按渠道比较 GMV"],
+            ["比较两期 GMV", "拆解订单数与客单价", "按渠道比较订单数"],
         )
-        self.assertEqual(state["plan_steps"][1]["status"], "superseded")
+        self.assertEqual([step["status"] for step in state["plan_steps"]], ["completed"] * 3)
         self.assertEqual(state["analysis_trace"][0]["information_gain"], 4)
         self.assertEqual(state["analysis_trace"][-1]["analysis_type"], "sufficient")
+        self.assertNotIn("继续拆解客单价", [item["question"] for item in state["analysis_evidence"]])
+
+    def test_evidence_score_explains_failure_and_truncation_penalties(self) -> None:
+        state = {
+            "analysis_evidence": [
+                {"question": f"第 {index} 轮", "row_count": 1, "rows": [{"value": index}]}
+                for index in range(3)
+            ],
+            "result_validation": {"ok": True},
+            "analysis_plan": {"needs_followup": True, "information_gain": 1},
+        }
+        clean = evidence_sufficiency(state)
+        self.assertEqual(clean["score"], 0.88)
+        state["previous_failures"] = [{"message": "失败"}, {"message": "失败"}]
+        state["analysis_evidence"][-1]["truncated"] = True
+        penalized = evidence_sufficiency(state)
+        self.assertEqual(penalized["score"], 0.68)
+        self.assertEqual(penalized["components"]["failure_penalty"], 0.12)
+        self.assertEqual(penalized["components"]["truncation_penalty"], 0.08)
+        self.assertIn("不是概率", penalized["note"])
+
+    def test_replan_stops_without_sql_budget(self) -> None:
+        from unittest.mock import patch
+        from src import graph
+        from src.state import default_state
+
+        observation = {"question": "比较两期 GMV", "rows": [{"previous": 100, "current": 82}]}
+        state = dict(default_state("为什么 GMV 下滑？"))
+        state.update({
+            "workflow_plan": {"max_depth": 3, "max_tool_calls": 2},
+            "tool_calls_used": 2,
+            "analysis_evidence": [observation],
+            "current_observation": observation,
+            "plan_steps": [{"id": "step_1", "question": "比较两期 GMV", "status": "completed"}],
+            "followup_question": "比较两期 GMV",
+        })
+        with patch.object(graph, "_get_llm", side_effect=AssertionError("无需再调用模型")):
+            update = graph.plan_analysis(state)
+        self.assertFalse(update["analysis_plan"]["needs_followup"])
+        self.assertEqual(update["analysis_plan"]["analysis_type"], "tool_budget_limit")
+        self.assertNotIn("plan_steps", update)
+        self.assertIsNone(update["followup_question"])
+        self.assertEqual(update["analysis_trace"][0]["observation"], observation)
 
 if __name__ == "__main__":
     unittest.main()

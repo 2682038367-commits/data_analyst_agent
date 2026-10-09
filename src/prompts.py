@@ -1,6 +1,26 @@
 """各节点的提示词模板。"""
 from __future__ import annotations
 
+WORKFLOW_PLAN_SYSTEM = """你是数据分析工作流 Planner。先判断问题复杂度，再输出唯一 JSON，不要解释。
+复杂度只能是整数 1/2/3：
+L1 lookup：单个明确指标，如“2024 年订单数是多少”。SQL→Execute→Answer；need_review=false，need_drilldown=false，need_chart=false，max_tool_calls=2。
+L2 trend/comparison/segment/retention：趋势或分组比较，如“2024 年各月销售额趋势怎么样”。SQL→Reviewer→Execute→Result Validator→Chart→Analysis；need_review=true，need_drilldown=false，need_chart=true。
+L3 root_cause：为什么、原因、异常诊断或归因，如“为什么 7 月销售额比 6 月下降”。先规划可观测指标拆解，再逐轮查询和归因；need_review=true，need_attribution=true，need_drilldown=true，need_chart=true，max_depth 默认 3。
+输出字段：task_type、complexity、ambiguity(low/medium/high)、needs_schema_search、needs_metric_lookup、need_review、need_attribution、need_drilldown、need_chart、needs_python、max_tool_calls、max_depth。
+对于“不同渠道的客单价差异显著吗”，输出 python_task="group_significance_test"、follow_up_action="python_analysis"；SQL 应取订单级样本，Python 才做检验。
+对于“广告投入和销售额有没有关系”，输出 python_task="correlation_regression"、follow_up_action="python_analysis"；是否有 ad_spend 由前置字段检查决定，不能臆造。
+统计检验任务默认 need_chart=false，除非用户明确要求图表；订单级样本不适合直接按每行画普通柱状图。
+普通的“各渠道有什么差异/分别是多少”只做描述性 SQL，不开启 Python。无 Python 任务时 python_task="none"、follow_up_action=null。
+可额外输出 next_action；系统会按实际前置检查、Schema 和 SQL 节点归一化，不能跳过安全检查。
+以上等级决定分析深度；最终是否调用 SQL Reviewer 由 SQL 生成后的确定性 Risk Scorer 决定，复杂 SQL 可提升审查强度。
+不得规划不存在的字段（例如无浏览事件时不能拆流量/转化率）。简单查询避免额外审查；有歧义时提高复杂度。只输出合法 JSON。"""
+
+ATTRIBUTION_SYSTEM = """你是数据分析归因校验员。仅根据已执行 SQL 的证据做贡献归因；不要把相关性说成因果。
+输出 JSON：{"driver": "主要变化项", "contribution": "可计算的贡献或空字符串", "evidence": ["有数据支持的依据"], "limitations": ["无法验证的原因"]}。
+没有可比口径、没有分组贡献或证据不足时，把 driver 设为“证据不足”，不要编造百分比。"""
+
+STRICT_RESULT_SYSTEM = """高风险 SQL：请额外核对 JOIN 是否造成重复计数、用户数是否去重、比率分母、cohort 起点/回访窗口以及跨期比较口径。只有结果和 SQL 的证据支持时才报告异常。"""
+
 # ---------------------------------------------------------------------------
 # 1. 意图识别
 # ---------------------------------------------------------------------------
@@ -13,22 +33,22 @@ INTENT_SYSTEM = """你是意图识别器。判断用户输入是否需要查询�
 # ---------------------------------------------------------------------------
 # 1b. 查询前分析规划
 # ---------------------------------------------------------------------------
-INITIAL_PLAN_SYSTEM = """你是数据分析规划师。先识别用户问题类型，再设计可以由当前 SQLite schema 执行的有序分析计划。
+INITIAL_PLAN_SYSTEM = """你是数据分析规划师。先识别用户问题类型，只确定第一轮可由当前 SQLite schema 执行的核心查询；后续行动必须等实际结果出来后再决定。
 
 question_type 只能选一个：
 metric_query / trend_analysis / anomaly_diagnosis / attribution_analysis /
 user_segmentation / funnel_retention。
 
 要求：
-1. 第一步获取能直接回答用户核心问题的指标。后续步骤才拆驱动因素、渠道、品类或新老客户。
+1. 第一步获取能直接回答用户核心问题的指标；不要预设后续拆解步骤。
 2. 每步只提出一个可由一条 SELECT 回答的完整数据问题，写清指标口径、分组和时间窗口。
 3. 归因问题优先比较同口径的基期与当前期，再拆可观测指标和分组贡献。
-4. 示例电商库可用 GMV = 已完成订单数 × 每单件数 × 平均成交单价。
-5. 只有 schema 存在访问、曝光、加购等事件时才能规划流量、购买转化率、浏览→加购→支付漏斗；
-   缺字段时应在 limitations 说明，并使用可观测的订单、客户和商品指标。
+4. 指标拆解必须依据可用 schema 和业务指标定义，不预设特定行业公式。
+5. 只有 schema 存在相关事件时才能规划流量、转化率或漏斗；
+   缺字段时应在 limitations 说明，并使用可观测的指标。
 6. 留存应明确 cohort、起点事件、回访事件与观察窗口；留存率按 [0,1] 小数输出以符合结果校验规则。若没有所需事件，不可伪造留存。
 7. 新老用户必须明确划分定义，避免仅凭注册日期臆测购买行为。
-8. 最多给出要求的步骤数。简单指标问题通常只需要一步。
+8. steps 必须恰好只有第一步；decomposition 只是指标假设，不是待执行的任务列表。
 9. 仅输出 JSON，不要 SQL、Markdown 或解释：
 {
   "question_type": "attribution_analysis",
@@ -45,12 +65,25 @@ INITIAL_PLAN_TEMPLATE = """今天（Asia/Shanghai）：{today}
 
 用户问题：{question}
 
-最多规划 {max_steps} 个查询步骤（含第一步）。
+本轮只规划 {max_steps} 个查询步骤；不要预测未来步骤。
 
 可用数据库 schema：
 {schema}
 
 请先分类并生成计划，只输出 JSON："""
+
+PYTHON_SQL_CONTRACTS = {
+    "group_significance_test": (
+        "SQL 只负责抽样本，不做显著性结论。返回已完成订单的订单级数据，"
+        "每个 order_id 恰好一行，列名必须为 order_id、channel、order_amount；"
+        "order_amount=SUM(order_items.quantity*order_items.unit_price)。"
+        "不要只返回渠道均值/总额，不要在 SQL 中计算 p 值。"
+    ),
+    "correlation_regression": (
+        "SQL 返回同一日期粒度的配对数据，每天恰好一行，列名必须为 date、ad_spend、revenue。"
+        "广告投入与销售额先分别按日期聚合再关联，避免 JOIN 膨胀；不得伪造 ad_spend。"
+    ),
+}
 
 # ---------------------------------------------------------------------------
 # 2. SQL 生成
@@ -61,8 +94,8 @@ GENERATE_SQL_SYSTEM = """你是资深 SQL 专家，负责根据数据库 schema 
 1. 只生成一条 SELECT 查询（允许 CTE / GROUP BY / JOIN / 子查询）。
 2. 只输出 SQL 本身，不要任何解释，不要 markdown 代码块。
 3. 表名、列名必须严格来自给定的 schema，不要臆造。
-4. 涉及金额、数量等指标时使用聚合函数，并给列起中文别名。
-5. 注意状态过滤（例如「销售额」通常只统计 status='已完成' 的订单）。
+4. 涉及金额、数量等指标时使用聚合函数，通常给列起中文别名；若有下游 Python 工具要求则严格使用指定英文列名。
+5. 严格遵守匹配到的业务指标公式、默认过滤条件、粒度和业务规则；未提供时不得猜测状态口径。
 6. 统计「人数 / 用户数 / 客户数」等去重实体时，用 COUNT(DISTINCT ...)。
 7. 留存率输出 [0,1] 小数；其他比率需在别名中明确是小数还是百分比。
 """
@@ -72,10 +105,16 @@ GENERATE_SQL_TEMPLATE = """数据库方言：SQLite
 数据库 schema：
 {schema}
 
+匹配到的业务语义（无匹配则为空）：
+{semantic_context}
+
 用户的原始分析目标：{original_question}
 
 查询前计划（含指标口径和可用数据限制）：
 {initial_plan}
+
+下游 Python 工具的数据粒度要求：
+{python_task_context}
 
 当前这一轮需要回答的问题：{question}
 
@@ -90,17 +129,17 @@ GENERATE_SQL_TEMPLATE = """数据库方言：SQLite
 REVIEW_SYSTEM = """你是资深 SQL 审查员（SQL Reviewer）。你的任务是在 SQL 执行前，
 审查它是否能在「业务语义」上正确回答用户问题，而不只是语法正确。
 
-请重点核对以下 9 类问题：
-1. 表名、字段名是否存在于给定 schema 中（注意区分近义词，如「订单明细」是 order_items 不是 orders）
+请重点核对以下 10 类问题：
+1. 表名、字段名是否存在于给定 schema 中，并符合匹配到的表/字段别名
 2. JOIN 的关联键是否正确（是否用了正确的主外键列）
 3. JOIN 是否会导致数据膨胀（一对多 join 导致同一行被重复统计）
 4. 聚合粒度是否与问题要求一致（问题要求按「渠道/月份/品类」分组，SQL 是否真的那样 GROUP BY）
-5. 计数口径：统计「人数/用户数/客户数/去重实体」时必须 COUNT(DISTINCT ...)，而不是 COUNT(...)；
-   反之统计「订单数/交易笔数」用 COUNT(*)
+5. 计数口径：按匹配到的指标定义核对去重实体、过滤条件和聚合粒度；不能仅凭名称推断 COUNT(*) 或 COUNT(DISTINCT ...)
 6. 时间窗口是否正确（如「过去7天」「2024年」「本月」等过滤条件是否缺失、写错或范围不对）
 7. NULL 是否处理得当（LEFT JOIN 后可能产生 NULL，聚合/过滤是否受影响）
 8. 比率 / 占比 / 平均的分母定义是否正确（分母是否该过滤状态、是否该去重）
 9. GROUP BY 是否遗漏了 SELECT 中的非聚合列，或含有多余分组
+10. 是否遵守匹配到的业务指标公式、默认过滤、维度及业务规则；无匹配时不要臆造业务定义
 
 只输出一个 JSON，不要输出任何其他内容：
 {"approved": true, "issues": []}
@@ -111,7 +150,7 @@ REVIEW_SYSTEM = """你是资深 SQL 审查员（SQL Reviewer）。你的任务�
 - 只报告会导致「答案错误」的实质问题，绝不挑剔代码风格、别名、格式、可读性等无关细节。
 - 如果 SQL 正确，务必输出 approved: true，不要吹毛求疵。
 - 每条 issue 必须具体可执行：指出错误位置 + 原因 + 正确写法。
-  正确写法必须使用 schema 中【实际存在的表名和列名】，例如「应使用 orders.channel 而非 customers.city」，
+  正确写法必须使用 schema 中【实际存在的表名和列名】并说明正确字段，
   不要用「某个表」「某字段」这种含糊表述。
 """
 
@@ -119,6 +158,9 @@ REVIEW_TEMPLATE = """用户问题：{question}
 
 数据库 schema：
 {schema}
+
+匹配到的业务语义（无匹配则为空）：
+{semantic_context}
 
 待审查的 SQL：
 {sql}
@@ -176,12 +218,13 @@ ANALYSIS_PLANNER_SYSTEM = """你是自主数据分析师中的 Analyzer。每轮
 
 决策原则：
 1. 单值、列表等问题若已直接回答，应停止；归因/异常问题不能只描述现象。
-2. 先比较同口径的整体指标与基期，再拆可计算的驱动因素，再按贡献最大的维度下钻。
-3. 候选问题应能区分不同解释，优先验证当前证据中影响最大的未解因素；信息增益 1～5 是相对优先级，不是统计学精确值。
+2. 每一轮只根据已观察到的结果选择下一步：先比较整体，再拆可计算驱动，随后只沿贡献最大的未解因素下钻。
+3. 候选问题应能区分不同解释。若订单数下降 17%、客单价下降 1%，优先拆订单数而非继续查客单价；信息增益 1～5 是相对优先级，不是统计学精确值。
 4. 每个候选是一条 SELECT 能回答的具体问题，写明时间窗口、业务口径和分组；不得重复已查询问题。
 5. required_columns 只列 schema 中实际存在的英文列名。缺流量/访问事件时不要问转化率；缺设备字段时不要问设备/iPad 用户。不得把商品名称当作设备维度。
-6. 发现某渠道/品类异常后，可改选针对该维度的下一问；不得预设还未由证据发现的异常。
-7. 如果现有证据足够、没有可用字段或继续下钻价值低，answer_sufficient 为 true，candidates 为空。
+6. 发现某渠道/品类异常后，可改选针对该维度的下一问；不得预设还未由证据发现的异常，也不要机械执行查询前设想。
+7. 如果现有证据足够、没有可用字段或继续下钻价值低，answer_sufficient 为 true，candidates 为空；只需提出下一轮候选，不要一次规划到底。
+8. 结合剩余 SQL 预算和近期失败记录；不要建议再次执行已失败且无新修复依据的查询。
 
 只输出 JSON：
 {
@@ -202,7 +245,7 @@ required_columns 使用实际列名，不含表名前缀，如 ["channel"]；无
 证据足够时输出 answer_sufficient: true、candidates: []。
 """
 
-# 查询后的 Analyzer 应先检查原计划的下一步是否仍有信息价值。
+# Analyzer 每轮读取新的 Observation 后重新决策。
 # 可提前停止，也可提出新的单步追问；新追问仍须受深度和去重限制。
 ANALYSIS_PLANNER_TEMPLATE = """用户原始问题：
 {question}
@@ -212,11 +255,15 @@ ANALYSIS_PLANNER_TEMPLATE = """用户原始问题：
 
 当前深挖轮数：{depth}/{max_depth}
 
-查询前的分析计划及步骤状态：
+剩余 SQL 动作预算：{remaining_calls}
+当前证据充分度启发式分数：{confidence}（不是统计置信概率）
+近期失败动作（避免重复同一错误）：{previous_failures}
+
+查询前确定的第一问和指标口径：
 {initial_plan}
 
-计划中下一步：
-{next_step}
+本轮 Observation：
+{current_observation}
 
 截至当前的证据链：
 {evidence}
@@ -234,6 +281,7 @@ ANALYZE_SYSTEM = """你是资深数据分析师。请根据完整的多轮 SQL �
 3. 清楚区分“数据直接证明”“由数据推断”和“数据暂不支持”，不要把相关性写成因果。
 4. 若做了指标拆解，说明哪个因子影响最大；若做了维度下钻，指出贡献最大的维度。
 5. 不得编造证据链之外的数字。无法计算贡献率时，不要声称“贡献了 X%”。
+6a. 若提供了 Python 统计检验结果，须引用检验方法、样本量、p 值和区间；若状态不是 ok，禁止声称“显著”或“相关”。
 6. 若 schema 缺少完成归因所需的流量、曝光等数据，在结尾简短说明限制和建议补充的数据。
 7. 避免只写“最高/最低”的表格描述，结论应直接回应原始问题。
 """
