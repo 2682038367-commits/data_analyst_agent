@@ -11,6 +11,7 @@ L3 root_cause：为什么、原因、异常诊断或归因，如“为什么 7 �
 对于“广告投入和销售额有没有关系”，输出 python_task="correlation_regression"、follow_up_action="python_analysis"；是否有 ad_spend 由前置字段检查决定，不能臆造。
 统计检验任务默认 need_chart=false，除非用户明确要求图表；订单级样本不适合直接按每行画普通柱状图。
 普通的“各渠道有什么差异/分别是多少”只做描述性 SQL，不开启 Python。无 Python 任务时 python_task="none"、follow_up_action=null。
+python_task 只能是 "none"、"group_significance_test"、"correlation_regression" 或 "numeric_profile"；普通同比、环比和原因归因走 SQL 下钻，不能虚构 Python 任务。
 可额外输出 next_action；系统会按实际前置检查、Schema 和 SQL 节点归一化，不能跳过安全检查。
 以上等级决定分析深度；最终是否调用 SQL Reviewer 由 SQL 生成后的确定性 Risk Scorer 决定，复杂 SQL 可提升审查强度。
 不得规划不存在的字段（例如无浏览事件时不能拆流量/转化率）。简单查询避免额外审查；有歧义时提高复杂度。只输出合法 JSON。"""

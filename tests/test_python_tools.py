@@ -74,6 +74,28 @@ class PythonToolsTests(unittest.TestCase):
         malformed = normalize_workflow_plan({"task_type": "comparison", "python_task": []})
         self.assertEqual(malformed["python_task"], "none")
 
+    def test_year_over_year_attribution_uses_sql_not_python(self):
+        question = "2025年对比2024年的销售额变化原因"
+        for python_task in ("none", "yoy_attribution", "correlation_regression"):
+            with self.subTest(python_task=python_task):
+                plan = normalize_workflow_plan({
+                    "task_type": "attribution_analysis", "complexity": 3,
+                    "needs_python": True, "python_task": python_task,
+                }, question=question)
+                self.assertEqual(plan["task_type"], "root_cause")
+                self.assertEqual(plan["python_task"], "none")
+                self.assertFalse(plan["needs_python"])
+                self.assertEqual(plan["next_action"], "retrieve_schema")
+                self.assertTrue(plan["needs_drilldown"])
+
+    def test_explicit_none_python_task_keeps_descriptive_sql_path(self):
+        plan = normalize_workflow_plan({
+            "task_type": "comparison", "complexity": 2,
+            "python_task": "none", "needs_python": True,
+        }, question="2025 年和 2024 年销售额分别是多少？")
+        self.assertEqual(plan["python_task"], "none")
+        self.assertEqual(plan["next_action"], "generate_sql")
+
     def test_descriptive_questions_do_not_trigger_statistics(self):
         descriptive = normalize_workflow_plan({"task_type": "comparison", "complexity": 2},
             question="各渠道客单价有什么差异？")

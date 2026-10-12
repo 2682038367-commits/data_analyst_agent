@@ -140,6 +140,21 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(state["analysis_plan"]["needs_followup"], False)
         self.assertIsNotNone(state["attribution"])
 
+    def test_year_over_year_cause_does_not_stop_at_python_prerequisites(self):
+        question = "2025年对比2024年的销售额变化原因"
+        for python_task in ("none", "year_over_year_analysis"):
+            with self.subTest(python_task=python_task):
+                state, nodes = self._run({
+                    "task_type": "attribution_analysis", "complexity": 3,
+                    "python_task": python_task, "needs_python": True,
+                    "max_depth": 1, "max_tool_calls": 6,
+                }, question=question)
+                self.assertEqual(state["workflow_plan"]["python_task"], "none")
+                self.assertNotIn("check_tool_inputs", nodes)
+                self.assertNotIn("answer_python_unavailable", nodes)
+                self.assertIn("execute_sql", nodes)
+                self.assertIn("attribute", nodes)
+
     def test_high_risk_uses_strong_result_validation(self):
         sql = (
             "WITH a AS (SELECT * FROM orders), b AS (SELECT * FROM orders), "

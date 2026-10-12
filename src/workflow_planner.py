@@ -50,6 +50,10 @@ def normalize_workflow_plan(raw: Any, *, question: str = "", max_depth: int = 3)
         return value if isinstance(value, bool) else default
 
     requested_python_task = data.get("python_task")
+    requested_python_name = (
+        requested_python_task.strip().lower()
+        if isinstance(requested_python_task, str) else ""
+    )
     group_question = bool(
         re.search(r"客单价.*渠道|渠道.*客单价", question)
         and re.search(r"显著|统计检验|显著性|ANOVA|Kruskal|p\s*值", question, re.I)
@@ -63,6 +67,8 @@ def normalize_workflow_plan(raw: Any, *, question: str = "", max_depth: int = 3)
         python_task = "group_significance_test"
     elif correlation_question:
         python_task = "correlation_regression"
+    elif requested_python_name in {"none", "null"}:
+        python_task = "none"
     elif isinstance(requested_python_task, str) and requested_python_task in {
         "group_significance_test", "correlation_regression", "numeric_profile"
     }:
@@ -72,6 +78,13 @@ def normalize_workflow_plan(raw: Any, *, question: str = "", max_depth: int = 3)
     elif data.get("needs_python") is True:
         python_task = "numeric_profile"
     else:
+        python_task = "none"
+    # A root-cause request needs SQL drill-down, not an invented Python tool.
+    # Keep explicit statistical requests on the tool whitelist path.
+    if task == "root_cause" and not (group_question or correlation_question) and not re.search(
+        r"显著|统计检验|相关|回归|置信区间|p\s*值|ANOVA|Kruskal|bootstrap",
+        question, re.I,
+    ):
         python_task = "none"
     if task == "other" and (group_question or correlation_question):
         task, level = "comparison", 2
