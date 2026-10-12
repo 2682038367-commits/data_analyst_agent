@@ -11,6 +11,12 @@ from typing import Any, Dict, List, Sequence
 TOTAL_LABELS = {"总计", "合计", "总和", "全部", "整体", "total", "grand total"}
 RETENTION_RE = re.compile(r"留存|retention", re.IGNORECASE)
 RATE_RE = re.compile(r"率|占比|比例|百分比|percent|percentage|ratio|rate", re.IGNORECASE)
+# Growth/change rates are signed deltas, not bounded shares or probabilities.
+SIGNED_CHANGE_RE = re.compile(
+    r"同比|环比|增长率|下降率|变化率|变动率|增幅|降幅|涨跌幅|"
+    r"year.?over.?year|month.?over.?month|yoy|mom|growth.?rate|change.?rate|rate.?of.?change",
+    re.IGNORECASE,
+)
 AMOUNT_RE = re.compile(
     r"金额|销售额|营收|收入|流水|成交额|客单价|单价|售价|成本|amount|revenue|sales|price|cost",
     re.IGNORECASE,
@@ -141,14 +147,15 @@ def validate_result(
             ))
             continue
 
-        if RETENTION_RE.search(column):
+        signed_change = bool(SIGNED_CHANGE_RE.search(column))
+        if RETENTION_RE.search(column) and not signed_change:
             invalid = [value for value in values if value < 0 or value > 1]
             if invalid:
                 issues.append(_issue(
                     "retention_out_of_range", f"留存率列「{column}」存在超出 [0, 1] 的值",
                     column=column, observed=invalid[:3], expected="0 <= 留存率 <= 1",
                 ))
-        elif RATE_RE.search(column):
+        elif RATE_RE.search(column) and not signed_change:
             invalid = [value for value in values if value < 0 or value > 100]
             if invalid:
                 issues.append(_issue(
@@ -213,7 +220,7 @@ def validate_strict_result(
                 "all_null_metric", f"高风险查询的指标列「{column}」全部为 NULL",
                 column=column, expected="指标至少有一个非空值",
             ))
-        if re.search(r"小数|fraction|decimal|proportion", label, re.I):
+        if re.search(r"小数|fraction|decimal|proportion", label, re.I) and not SIGNED_CHANGE_RE.search(label):
             invalid = [value for value in _numeric_values(rows, column) if value < 0 or value > 1]
             if invalid:
                 issues.append(_issue(

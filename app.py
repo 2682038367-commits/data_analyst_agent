@@ -12,6 +12,7 @@ from src.config import (
 )
 from src.db import get_table_schema, init_db, list_tables
 from src.graph import run_agent
+from src.progress import summarize_progress
 from src.viz import build_figure
 
 st.set_page_config(page_title="LangGraph SQL Agent", page_icon="🛢️", layout="wide")
@@ -250,14 +251,31 @@ if prompt := st.chat_input("输入你的问题，例如：2024 年每月销售�
             st.markdown(prompt)
 
         with st.chat_message("assistant"):
-            with st.spinner("Agent 工作中…"):
+            result = None
+            steps = []
+            with st.status("🧭 Agent 正在规划分析…", expanded=True) as progress:
+                def show_progress(node: str, state: Dict[str, Any]) -> None:
+                    message = summarize_progress(node, state)
+                    if message:
+                        progress.write(message)
+                        title = message if len(message) <= 72 else message[:71] + "…"
+                        progress.update(label=title, state="running")
+
                 try:
-                    result, steps = run_agent(prompt)
+                    result, steps = run_agent(prompt, on_progress=show_progress)
                 except Exception as exc:  # noqa: BLE001
+                    progress.update(label="⚠️ Agent 分析中断", state="error", expanded=True)
                     st.error(f"运行出错：{exc}")
                     st.session_state.messages.append({"role": "assistant", "content": f"运行出错：{exc}"})
                 else:
-                    render_result(result, steps)
-                    st.session_state.messages.append(
-                        {"role": "assistant", "content": result.get("answer", "")}
+                    failed = "finalize_error" in steps or "answer_python_unavailable" in steps
+                    progress.update(
+                        label="⚠️ Agent 未能完成分析" if failed else "✅ Agent 分析完成",
+                        state="error" if failed else "complete",
+                        expanded=True,
                     )
+            if result is not None:
+                render_result(result, steps)
+                st.session_state.messages.append(
+                    {"role": "assistant", "content": result.get("answer", "")}
+                )

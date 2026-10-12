@@ -8,7 +8,7 @@ execution still passes deterministic read-only and compilation checks.
 import json
 import re
 from datetime import datetime
-from typing import Any, Dict, List, Tuple
+from typing import Any, Callable, Dict, List, Tuple
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -1098,8 +1098,11 @@ def build_graph():
 _graph = None
 
 
-def run_agent(question: str) -> Tuple[AgentState, List[str]]:
-    """执行一次 Agent 工作流，返回 (最终状态, 节点执行顺序)。"""
+def run_agent(
+    question: str,
+    on_progress: Callable[[str, AgentState], None] | None = None,
+) -> Tuple[AgentState, List[str]]:
+    """执行工作流；可选回调在每个节点更新后收到状态快照。"""
     global _graph
     if _graph is None:
         _graph = build_graph()
@@ -1116,4 +1119,6 @@ def run_agent(question: str) -> Tuple[AgentState, List[str]]:
             steps.append(node)
             if update:
                 state.update(update)
+            if on_progress is not None:
+                on_progress(node, dict(state))
     return state, steps

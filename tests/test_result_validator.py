@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import unittest
 
-from src.result_validator import validate_result
+from src.result_validator import validate_result, validate_strict_result
 
 
 class ResultValidatorTests(unittest.TestCase):
@@ -18,6 +18,33 @@ class ResultValidatorTests(unittest.TestCase):
     def test_detects_ratio_over_one_hundred_percent(self) -> None:
         report = validate_result([{"渠道": "线上", "销售占比": 101}], ["渠道", "销售占比"])
         self.assertIn("rate_out_of_range", {item["code"] for item in report["issues"]})
+
+    def test_negative_year_over_year_change_is_valid(self) -> None:
+        rows = [{
+            "2023年GMV": 473262.02,
+            "2024年GMV": 449835.55,
+            "GMV绝对变化额(2024相比2023)": -23426.47,
+            "GMV同比变化率(2024相比2023,小数)": -0.0495,
+        }]
+        columns = list(rows[0])
+        base = validate_result(rows, columns)
+        strong = validate_strict_result(rows, columns, base)
+        self.assertTrue(base["ok"], base["issues"])
+        self.assertTrue(strong["ok"], strong["issues"])
+
+    def test_growth_above_one_hundred_percent_is_valid(self) -> None:
+        rows = [{"销售额环比增长率_小数": 1.5}]
+        base = validate_result(rows, list(rows[0]))
+        strong = validate_strict_result(rows, list(rows[0]), base)
+        self.assertTrue(base["ok"], base["issues"])
+        self.assertTrue(strong["ok"], strong["issues"])
+
+    def test_retention_level_remains_bounded_but_its_change_can_be_negative(self) -> None:
+        rows = [{"次日留存率": 1.2, "次日留存率同比变化率_小数": -0.2}]
+        base = validate_result(rows, list(rows[0]))
+        strong = validate_strict_result(rows, list(rows[0]), base)
+        self.assertEqual({item["code"] for item in base["issues"]}, {"retention_out_of_range"})
+        self.assertEqual({item["column"] for item in strong["issues"]}, {"次日留存率"})
 
     def test_detects_negative_amount_but_allows_negative_profit(self) -> None:
         bad = validate_result([{"销售额": -1}], ["销售额"])
