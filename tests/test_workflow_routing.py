@@ -203,12 +203,13 @@ class RoutingTests(unittest.TestCase):
         state, nodes = self._run({
             "task_type": "comparison", "complexity": 2,
             "python_task": "correlation_regression", "follow_up_action": "python_analysis",
+            "stat_variables": {"x": "广告投入", "y": "销售额"},
         }, question="广告投入和销售额有没有关系？")
         self.assertEqual(nodes, [
             "plan_workflow", "check_tool_inputs", "answer_python_unavailable",
         ])
         self.assertEqual(state["python_insights"]["status"], "unsupported")
-        self.assertIn("ad_spend", state["answer"])
+        self.assertIn("广告投入", state["answer"])
 
     def test_group_significance_routes_sql_rows_to_python(self):
         def connection():
@@ -229,8 +230,8 @@ class RoutingTests(unittest.TestCase):
             return conn
 
         sql = (
-            "SELECT o.order_id AS order_id, o.channel AS channel, "
-            "SUM(i.quantity * i.unit_price) AS order_amount "
+            "SELECT o.order_id AS observation_id, o.channel AS \"group\", "
+            "SUM(i.quantity * i.unit_price) AS value "
             "FROM orders o JOIN order_items i ON o.order_id=i.order_id "
             "WHERE o.status='已完成' GROUP BY o.order_id, o.channel"
         )
@@ -246,7 +247,128 @@ class RoutingTests(unittest.TestCase):
         ])
         self.assertEqual(state["python_insights"]["status"], "ok")
         self.assertLess(state["python_insights"]["anova"]["p_value"], 0.05)
-        self.assertEqual(state["python_insights"]["unit"], "completed_order")
+        self.assertEqual(state["python_insights"]["unit"], "observation")
+
+    def test_categorical_question_overrides_wrong_correlation_route(self):
+        def connection():
+            conn = sqlite3.connect(":memory:")
+            conn.row_factory = sqlite3.Row
+            conn.executescript(
+                "CREATE TABLE orders (order_id INTEGER, status TEXT, channel TEXT);"
+                "CREATE TABLE order_items (order_id INTEGER, quantity INTEGER, unit_price REAL);"
+            )
+            for index in range(12):
+                conn.execute("INSERT INTO orders VALUES (?, ?, ?)",
+                             (index + 1, "已完成", "线上" if index < 6 else "门店"))
+                conn.execute("INSERT INTO order_items VALUES (?, 1, ?)",
+                             (index + 1, 100 + index if index < 6 else 200 + index))
+            return conn
+
+        sql = (
+            'SELECT o.order_id AS observation_id, o.channel AS "group", '
+            'SUM(i.quantity*i.unit_price) AS value FROM orders o '
+            'JOIN order_items i ON i.order_id=o.order_id '
+            "WHERE o.status='已完成' GROUP BY o.order_id,o.channel"
+        )
+        state, nodes = self._run({
+            "task_type": "root_cause", "complexity": 3,
+            "python_task": "correlation_regression",
+            "stat_variables": {"group": "渠道", "value": "销售额"},
+        }, sql=sql, question="有严格统计验证渠道和销售额之间的相关性吗？",
+            connection_factory=connection)
+        self.assertEqual(state["workflow_plan"]["task_type"], "comparison")
+        self.assertEqual(state["workflow_plan"]["python_task"], "group_significance_test")
+        self.assertEqual(state["python_insights"]["status"], "ok")
+        self.assertNotIn("answer_python_unavailable", nodes)
+        self.assertNotIn("retrieve_schema", nodes)
+
+    def test_grouped_sql_result_is_rejected_as_statistical_sample(self):
+        state = dict(default_state("有严格统计验证渠道和销售额之间的相关性吗？"))
+        state["workflow_plan"] = {"python_task": "group_significance_test"}
+        state["query_result"] = [
+            {"observation_id": "线上", "group": "线上", "value": 310493.72},
+            {"observation_id": "门店", "group": "门店", "value": 195834.69},
+            {"observation_id": "分销", "group": "分销", "value": 417159.84},
+        ]
+        state["columns"] = list(state["query_result"][0])
+        with patch.object(graph, "_get_llm", side_effect=AssertionError("invalid sample must not reach LLM")):
+            update = graph.check_results(state)
+        self.assertFalse(update["result_validation"]["ok"])
+        self.assertEqual(update["result_validation"]["issues"][-1]["code"], "statistical_sample_grain")
+        self.assertIn("每组仅一行", update["feedback"])
+
+    def test_valid_statistical_sample_skips_llm_answer_critic(self):
+        state = dict(default_state("渠道和销售额之间的差异显著吗？"))
+        state["workflow_plan"] = {"python_task": "group_significance_test"}
+        state["query_result"] = [
+            {"observation_id": index, "group": "A" if index < 6 else "B", "value": 100 + index}
+            for index in range(12)
+        ]
+        state["columns"] = list(state["query_result"][0])
+        with patch.object(graph, "_get_llm", side_effect=AssertionError("sample must go to Python, not LLM answer critic")):
+            update = graph.check_results(state)
+        self.assertTrue(update["result_validation"]["ok"])
+        self.assertEqual(update["review_issues"], [])
+
+    def test_chi_square_runs_through_workflow(self):
+        def connection():
+            conn = sqlite3.connect(":memory:")
+            conn.row_factory = sqlite3.Row
+            conn.execute("CREATE TABLE samples (id INTEGER, channel TEXT, segment TEXT)")
+            for index in range(40):
+                conn.execute("INSERT INTO samples VALUES (?, ?, ?)",
+                             (index, "A" if index < 20 else "B",
+                              "yes" if index < 18 or 20 <= index < 22 else "no"))
+            return conn
+
+        state, nodes = self._run({
+            "task_type": "comparison", "complexity": 2,
+            "python_task": "correlation_regression",
+            "stat_variables": {"x_category": "samples.channel", "y_category": "samples.segment"},
+        }, sql="SELECT id AS observation_id, channel AS x_category, segment AS y_category FROM samples",
+            question="channel 与 segment 是否有关联？", connection_factory=connection)
+        self.assertEqual(state["workflow_plan"]["python_task"], "chi_square_independence_test")
+        self.assertEqual(state["python_insights"]["status"], "ok")
+        self.assertLess(state["python_insights"]["p_value"], 0.05)
+        self.assertIn("python_analysis", nodes)
+
+    def test_controlled_group_regression_runs_through_workflow(self):
+        def connection():
+            conn = sqlite3.connect(":memory:")
+            conn.row_factory = sqlite3.Row
+            conn.execute("CREATE TABLE samples (id INTEGER, channel TEXT, revenue REAL, age REAL)")
+            for index in range(40):
+                age = 20 + index % 20 + (10 if index >= 20 else 0)
+                conn.execute("INSERT INTO samples VALUES (?, ?, ?, ?)",
+                             (index, "A" if index < 20 else "B", 2 * age + (index % 5) * 0.3, age))
+            return conn
+
+        state, nodes = self._run({
+            "task_type": "comparison", "complexity": 2,
+            "python_task": "group_significance_test",
+            "stat_variables": {"group": "samples.channel", "value": "samples.revenue",
+                               "controls": ["samples.age"]},
+        }, sql='SELECT id AS observation_id, channel AS "group", revenue AS value, '
+               'age AS control_numeric_1 FROM samples',
+            question="控制 age 后 channel 与 revenue 的差异显著吗？", connection_factory=connection)
+        self.assertEqual(state["python_insights"]["status"], "ok")
+        self.assertEqual(state["python_insights"]["regression"]["adjusted_for"], ["control_numeric_1"])
+        self.assertEqual(state["python_insights"]["variable_bindings"]["controls"][0]["source"], "samples.age")
+        self.assertIn("python_analysis", nodes)
+
+    def test_missing_requested_control_column_retries_sql(self):
+        state = dict(default_state("控制 age 后 channel 与 revenue 的差异显著吗？"))
+        state["workflow_plan"] = {"python_task": "group_significance_test", "stat_bindings": {
+            "controls": [{"column_alias": "control_numeric_1", "source": "samples.age"}],
+        }}
+        state["query_result"] = [
+            {"observation_id": index, "group": "A" if index < 6 else "B", "value": 100 + index}
+            for index in range(12)
+        ]
+        state["columns"] = list(state["query_result"][0])
+        update = graph.check_results(state)
+        self.assertFalse(update["result_validation"]["ok"])
+        self.assertIn("control_numeric_1", update["feedback"])
 
     def test_ad_spend_correlation_routes_daily_rows_to_python(self):
         def connection():
@@ -272,7 +394,7 @@ class RoutingTests(unittest.TestCase):
             "FROM orders o JOIN order_items i ON o.order_id=i.order_id "
             "WHERE o.status='已完成' GROUP BY o.order_date), "
             "spend_by_day AS (SELECT date, SUM(ad_spend) AS ad_spend FROM ads GROUP BY date) "
-            "SELECT s.date AS date, s.ad_spend AS ad_spend, r.revenue AS revenue "
+            "SELECT s.date AS observation_id, s.ad_spend AS x, r.revenue AS y "
             "FROM spend_by_day s JOIN revenue_by_day r ON s.date=r.date"
         )
         state, nodes = self._run({
@@ -293,14 +415,15 @@ class RoutingTests(unittest.TestCase):
         state["workflow_plan"] = normalize_workflow_plan({
             "task_type": "comparison", "complexity": 2,
             "python_task": "group_significance_test",
-        })
+        }, question=state["question"])
+        state["workflow_plan"]["python_task"] = "group_significance_test"
         state["query_result"] = [
-            {"channel": "线上", "order_amount": 100},
-            {"channel": "门店", "order_amount": 200},
+            {"group": "线上", "value": 100},
+            {"group": "门店", "value": 200},
         ]
         update = graph.python_analysis(state)
         self.assertTrue(update["python_insights"]["retryable"])
-        self.assertIn("order_id", update["feedback"])
+        self.assertIn("observation_id", update["feedback"])
         state.update(update)
         self.assertEqual(graph.route_after_python(state), "repair_sql")
 

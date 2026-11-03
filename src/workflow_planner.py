@@ -54,25 +54,18 @@ def normalize_workflow_plan(raw: Any, *, question: str = "", max_depth: int = 3)
         requested_python_task.strip().lower()
         if isinstance(requested_python_task, str) else ""
     )
-    group_question = bool(
-        re.search(r"客单价.*渠道|渠道.*客单价", question)
-        and re.search(r"显著|统计检验|显著性|ANOVA|Kruskal|p\s*值", question, re.I)
-    )
-    correlation_question = bool(
-        re.search(r"广告.*(?:投入|花费|支出)|ad.?spend", question, re.I)
-        and re.search(r"销售额|营收|收入|revenue", question, re.I)
-        and re.search(r"相关|关系|回归|影响|correlation|regression", question, re.I)
-    )
-    if group_question:
-        python_task = "group_significance_test"
-    elif correlation_question:
-        python_task = "correlation_regression"
+    statistical_question = bool(re.search(
+        r"显著|统计检验|统计验证|显著性|相关|关联|有没有关系|回归|卡方|独立性检验|控制.{0,20}(差异|影响|关系)|置信区间|p\s*值|ANOVA|Kruskal|bootstrap|correlation|regression|chi.square",
+        question, re.I,
+    ))
+    if statistical_question:
+        python_task = "auto_statistical_test"
     elif requested_python_name in {"none", "null"}:
         python_task = "none"
-    elif isinstance(requested_python_task, str) and requested_python_task in {
-        "group_significance_test", "correlation_regression", "numeric_profile"
-    }:
-        python_task = requested_python_task
+    elif requested_python_name in {"group_significance_test", "correlation_regression", "chi_square_independence_test"}:
+        python_task = "none"  # The question must itself request a statistical test.
+    elif requested_python_name == "numeric_profile":
+        python_task = "numeric_profile"
     elif isinstance(requested_python_task, str) and requested_python_task:
         python_task = "unsupported"
     elif data.get("needs_python") is True:
@@ -81,14 +74,11 @@ def normalize_workflow_plan(raw: Any, *, question: str = "", max_depth: int = 3)
         python_task = "none"
     # A root-cause request needs SQL drill-down, not an invented Python tool.
     # Keep explicit statistical requests on the tool whitelist path.
-    if task == "root_cause" and not (group_question or correlation_question) and not re.search(
-        r"显著|统计检验|相关|回归|置信区间|p\s*值|ANOVA|Kruskal|bootstrap",
-        question, re.I,
-    ):
+    if task == "root_cause" and not statistical_question:
         python_task = "none"
-    if task == "other" and (group_question or correlation_question):
+    if statistical_question and task in {"other", "root_cause"} and not re.search(r"为什么|原因|归因|导致|为何", question):
         task, level = "comparison", 2
-    if python_task in {"group_significance_test", "correlation_regression", "unsupported"} and task != "other":
+    if python_task in {"auto_statistical_test", "group_significance_test", "correlation_regression", "chi_square_independence_test", "unsupported"} and task != "other":
         level = max(level, 2)
         if task == "lookup":
             task = "comparison"
@@ -105,6 +95,16 @@ def normalize_workflow_plan(raw: Any, *, question: str = "", max_depth: int = 3)
         "needs_attribution": flag("need_attribution", "needs_attribution", level == 3),
     }
     plan["python_task"] = python_task if level else "none"
+    raw_variables = data.get("stat_variables")
+    plan["stat_variables"] = {
+        role: value.strip() for role, value in raw_variables.items()
+        if role in {"group", "value", "x", "y", "x_category", "y_category"} and isinstance(value, str) and value.strip()
+    } if isinstance(raw_variables, dict) else {}
+    if isinstance(raw_variables, dict) and isinstance(raw_variables.get("controls"), list):
+        plan["stat_variables"]["controls"] = [
+            value.strip() for value in raw_variables["controls"][:4]
+            if isinstance(value, str) and value.strip()
+        ]
     plan["follow_up_action"] = "python_analysis" if plan["python_task"] != "none" else None
     if level >= 2:
         plan["needs_sql_review"] = True
@@ -112,6 +112,9 @@ def normalize_workflow_plan(raw: Any, *, question: str = "", max_depth: int = 3)
         plan["needs_schema_search"] = True
         plan["needs_drilldown"] = True
         plan["needs_attribution"] = True
+    elif statistical_question:
+        plan["needs_drilldown"] = False
+        plan["needs_attribution"] = False
     if level == 0:
         for key in tuple(plan):
             if key.startswith("needs_"):
@@ -141,7 +144,7 @@ def normalize_workflow_plan(raw: Any, *, question: str = "", max_depth: int = 3)
     )
     plan["next_action"] = (
         "check_tool_inputs" if plan["python_task"] in {
-            "group_significance_test", "correlation_regression", "unsupported"
+            "auto_statistical_test", "group_significance_test", "correlation_regression", "chi_square_independence_test", "unsupported"
         } else plan["sql_action"]
     )
     return plan

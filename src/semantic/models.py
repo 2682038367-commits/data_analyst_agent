@@ -10,6 +10,7 @@ from typing import Any, Mapping
 class AliasDefinition:
     aliases: tuple[str, ...] = ()
     description: str = ""
+    optional: bool = False
 
 
 @dataclass(frozen=True)

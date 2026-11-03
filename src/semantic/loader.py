@@ -80,9 +80,12 @@ def load_semantic_config(path: Path | str, *, catalog: Mapping[str, Any] | None 
     }
     fields = {
         str(key): AliasDefinition(_aliases(_mapping(value, f"fields.{key}").get("aliases"), f"fields.{key}"),
-                                  str(value.get("description") or ""))
+                                  str(value.get("description") or ""),
+                                  value.get("optional", False))
         for key, value in _mapping(data.get("fields", {}), "fields").items()
     }
+    if any(not isinstance(definition.optional, bool) for definition in fields.values()):
+        raise ValueError("fields.*.optional 必须是布尔值")
     rules = {}
     for key, raw_rule in _mapping(data.get("business_rules", {}), "business_rules").items():
         item = _mapping(raw_rule, f"business_rules.{key}")
@@ -147,8 +150,8 @@ def validate_semantic_config(layer: SemanticLayer, catalog: Mapping[str, Any], *
     for name in layer.tables:
         if name not in tables:
             issues.append(f"Semantic table 不存在于数据库：{name}")
-    for name in layer.fields:
-        if name not in fields:
+    for name, definition in layer.fields.items():
+        if name not in fields and not definition.optional:
             issues.append(f"Semantic field 不存在于数据库：{name}")
     for dimension in layer.dimensions.values():
         if dimension.field not in fields:

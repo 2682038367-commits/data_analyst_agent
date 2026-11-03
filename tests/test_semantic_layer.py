@@ -72,7 +72,8 @@ class SemanticLayerTests(unittest.TestCase):
             analysis_context="", error_feedback="",
         )
         review = prompts.REVIEW_TEMPLATE.format(
-            question="客单价", schema="orders", semantic_context=context, sql="SELECT 1"
+            question="客单价", schema="orders", semantic_context=context,
+            python_task_context="无", sql="SELECT 1"
         )
         for rendered in (generate, review):
             self.assertIn("gmv / paid_order_count", rendered)

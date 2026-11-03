@@ -46,7 +46,8 @@ from .analysis_workflow import (
 from .db import get_connection
 from .result_validator import format_validation_feedback, validate_result, validate_strict_result
 from .sql_risk import score_sql_risk
-from .python_tools import check_python_prerequisites, run_python_task
+from .python_tools import run_python_task, validate_sample_contract
+from .statistics_routing import bind_statistical_request
 from .workflow_planner import normalize_workflow_plan
 from .schema_linking import link_question_to_schema, resolve_question_semantics
 from .semantic.resolver import render_semantic_context
@@ -189,22 +190,39 @@ def plan_workflow(state: AgentState) -> Dict[str, Any]:
 
 
 def check_tool_inputs(state: AgentState) -> Dict[str, Any]:
-    """Route only supported statistical tasks to SQL; inspect metadata, not data."""
+    """Bind statistical variable roles against discovered metadata before SQL."""
     task = state["workflow_plan"]["python_task"]
+    if task == "unsupported":
+        check = {"ok": False, "reason": "未注册的 Python 统计任务"}
+        return {"tool_check": check, "python_insights": {"status": "unsupported", "task": task,
+                                                   "reason": check["reason"]}}
     conn = get_connection()
     try:
         names = [row[0] for row in conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
         )]
-        columns = {}
+        tables = []
         for name in names:
             quoted = name.replace('"', '""')
-            columns[name] = {row[1] for row in conn.execute(f'PRAGMA table_info("{quoted}")')}
+            columns = []
+            for row in conn.execute(f'PRAGMA table_info("{quoted}")'):
+                declared = str(row[2] or "").upper()
+                kind = ("number" if any(token in declared for token in ("INT", "REAL", "NUM", "DEC", "FLOAT", "DOUBLE"))
+                        else "text" if any(token in declared for token in ("TEXT", "CHAR", "CLOB")) else "other")
+                columns.append({"name": row[1], "qualified_name": f"{name}.{row[1]}",
+                                "type": declared, "kind": kind})
+            tables.append({"name": name, "columns": columns})
     finally:
         conn.close()
-    check = check_python_prerequisites(task, columns)
+    plan = dict(state["workflow_plan"])
+    check = bind_statistical_request(state["question"], {"tables": tables}, task,
+                                     plan.get("stat_variables"))
     updates = {"tool_check": check}
-    if not check["ok"]:
+    if check["ok"]:
+        plan["python_task"] = check["task"]
+        plan["stat_bindings"] = check["bindings"]
+        updates["workflow_plan"] = plan
+    else:
         updates["python_insights"] = {"status": "unsupported", "task": task,
                                       "reason": check["reason"]}
     return updates
@@ -236,6 +254,16 @@ def _semantic_for_state(state: AgentState) -> tuple[Dict[str, Any], str]:
     if links is None:
         links = resolve_question_semantics(active_question(state))
     return links, render_semantic_context(links)
+
+
+def _statistical_sql_context(state: AgentState) -> str:
+    plan = state.get("workflow_plan") or {}
+    contract = prompts.PYTHON_SQL_CONTRACTS.get(plan.get("python_task"))
+    if not contract:
+        return "无"
+    return contract + "\n已验证变量绑定：" + json.dumps(
+        plan.get("stat_bindings") or {}, ensure_ascii=False
+    )
 
 
 def lookup_metric(state: AgentState) -> Dict[str, Any]:
@@ -316,9 +344,7 @@ def generate_sql(state: AgentState) -> Dict[str, Any]:
         semantic_context=semantic_context,
         original_question=state["question"],
         initial_plan=json.dumps(state.get("initial_plan") or {}, ensure_ascii=False),
-        python_task_context=prompts.PYTHON_SQL_CONTRACTS.get(
-            (state.get("workflow_plan") or {}).get("python_task"), "无"
-        ),
+        python_task_context=_statistical_sql_context(state),
         question=current_question,
         analysis_context=format_evidence(state.get("analysis_evidence") or []),
         error_feedback=feedback,
@@ -370,6 +396,7 @@ def review_sql(state: AgentState) -> Dict[str, Any]:
     issues = _llm_review_sql(
         current_question, state.get("schema") or compact_schema(), sql,
         semantic_context=semantic_context,
+        python_task_context=_statistical_sql_context(state),
     )
     if issues:
         feedback = "SQL 语义审查发现问题，请针对性修复：\n" + "\n".join(f"- {i}" for i in issues)
@@ -378,9 +405,12 @@ def review_sql(state: AgentState) -> Dict[str, Any]:
     return {"review_issues": [], "feedback": None}
 
 
-def _llm_review_sql(question: str, schema: str, sql: str, *, semantic_context: str = "") -> List[str]:
+def _llm_review_sql(question: str, schema: str, sql: str, *, semantic_context: str = "",
+                    python_task_context: str = "无") -> List[str]:
     """LLM 语义审查，返回问题列表；解析失败则放行（fail-open）。"""
-    prompt = prompts.REVIEW_TEMPLATE.format(question=question, schema=schema, sql=sql, semantic_context=semantic_context)
+    prompt = prompts.REVIEW_TEMPLATE.format(question=question, schema=schema, sql=sql,
+                                            semantic_context=semantic_context,
+                                            python_task_context=python_task_context)
     llm = _get_llm()
     resp = llm.invoke([
         SystemMessage(content=prompts.REVIEW_SYSTEM),
@@ -431,6 +461,14 @@ def _check_results(state: AgentState, *, strict: bool = False) -> Dict[str, Any]
     else:
         report = {**report, "validation_level": "standard"}
     report["risk_score"] = (state.get("sql_risk") or {}).get("score", 0)
+    sample_issue = validate_sample_contract(
+        (state.get("workflow_plan") or {}).get("python_task", "none"), rows,
+        (state.get("workflow_plan") or {}).get("stat_bindings"),
+    )
+    if sample_issue:
+        report = {**report, "ok": False, "issues": [*report["issues"],
+                 {"code": "statistical_sample_grain", "severity": "error",
+                  "message": sample_issue}]}
     history = list(state.get("validation_history") or [])
     if not report["ok"]:
         history.append({
@@ -448,9 +486,16 @@ def _check_results(state: AgentState, *, strict: bool = False) -> Dict[str, Any]
             "feedback": format_validation_feedback(report),
         }
 
+    # Statistical SQL returns input samples, not the final statistical answer.
+    # Let the whitelisted Python tool check sample adequacy and calculate the test;
+    # an LLM result critic tends to mistake missing SQL p-values for a bad query.
+    if (state.get("workflow_plan") or {}).get("python_task") in prompts.PYTHON_SQL_CONTRACTS:
+        return {"result_validation": report, "review_issues": [], "feedback": None}
+
     # 第二层：粒度、时间窗口、业务量级等需要上下文的异常由 LLM 复核。
     prompt = prompts.CHECK_RESULT_TEMPLATE.format(
         question=current_question,
+        python_task_context=_statistical_sql_context(state),
         sql=state.get("sql_query", ""),
         columns=", ".join(columns),
         row_count=len(rows),
@@ -683,7 +728,7 @@ def analyze(state: AgentState) -> Dict[str, Any]:
             ensure_ascii=False,
         ),
         analysis_trace=json.dumps(state.get("analysis_trace") or [], ensure_ascii=False),
-        evidence=format_evidence(evidence, row_limit=50) + "\n归因校验：" + json.dumps(state.get("attribution") or {}, ensure_ascii=False) + "\nPython数值概览：" + json.dumps(state.get("python_insights") or {}, ensure_ascii=False),
+        evidence=format_evidence(evidence, row_limit=50) + "\n归因校验：" + json.dumps(state.get("attribution") or {}, ensure_ascii=False) + "\nPython统计结果：" + json.dumps(state.get("python_insights") or {}, ensure_ascii=False),
     )
     llm = _get_llm()
     resp = llm.invoke([
@@ -704,6 +749,8 @@ def python_analysis(state: AgentState) -> Dict[str, Any]:
                   "summary": numeric.describe().round(4).to_dict() if not numeric.empty else {}}
     else:
         result = run_python_task(task, rows)
+    if result.get("status") == "ok" and (state.get("workflow_plan") or {}).get("stat_bindings"):
+        result = {**result, "variable_bindings": state["workflow_plan"]["stat_bindings"]}
     updates = {"python_insights": result}
     if result.get("retryable"):
         updates["feedback"] = f"Python 统计工具拒绝当前 SQL 的数据粒度：{result['reason']}。请按下游工具契约重写 SQL。"

@@ -7,11 +7,10 @@ L1 lookup：单个明确指标，如“2024 年订单数是多少”。SQL→Exe
 L2 trend/comparison/segment/retention：趋势或分组比较，如“2024 年各月销售额趋势怎么样”。SQL→Reviewer→Execute→Result Validator→Chart→Analysis；need_review=true，need_drilldown=false，need_chart=true。
 L3 root_cause：为什么、原因、异常诊断或归因，如“为什么 7 月销售额比 6 月下降”。先规划可观测指标拆解，再逐轮查询和归因；need_review=true，need_attribution=true，need_drilldown=true，need_chart=true，max_depth 默认 3。
 输出字段：task_type、complexity、ambiguity(low/medium/high)、needs_schema_search、needs_metric_lookup、need_review、need_attribution、need_drilldown、need_chart、needs_python、max_tool_calls、max_depth。
-对于“不同渠道的客单价差异显著吗”，输出 python_task="group_significance_test"、follow_up_action="python_analysis"；SQL 应取订单级样本，Python 才做检验。
-对于“广告投入和销售额有没有关系”，输出 python_task="correlation_regression"、follow_up_action="python_analysis"；是否有 ad_spend 由前置字段检查决定，不能臆造。
-统计检验任务默认 need_chart=false，除非用户明确要求图表；订单级样本不适合直接按每行画普通柱状图。
+统计检验先识别变量角色：分类变量 × 数值变量使用 group_significance_test；两个数值变量使用 correlation_regression；两个分类变量使用 chi_square_independence_test。输出 stat_variables，例如 {"group":"渠道","value":"销售额"}、{"x":"广告投入","y":"销售额"} 或 {"x_category":"渠道","y_category":"是否复购"}。若用户明确要求“控制客户类型”等因素，仅对分类 × 数值问题可额外输出 stat_variables.controls=["客户类型"]，不能自行添加未要求的控制变量。实际任务由表结构和语义指标核对后决定，不能仅凭你输出的工具名。SQL 应取独立观测级样本，Python 才做检验；不存在的变量不得臆造。分类变量不得编码后拿去做 Pearson 相关。
+统计检验任务默认 need_chart=false，除非用户明确要求图表；观测级样本不适合直接按每行画普通柱状图。
 普通的“各渠道有什么差异/分别是多少”只做描述性 SQL，不开启 Python。无 Python 任务时 python_task="none"、follow_up_action=null。
-python_task 只能是 "none"、"group_significance_test"、"correlation_regression" 或 "numeric_profile"；普通同比、环比和原因归因走 SQL 下钻，不能虚构 Python 任务。
+python_task 只能是 "none"、"group_significance_test"、"correlation_regression"、"chi_square_independence_test" 或 "numeric_profile"；普通同比、环比和原因归因走 SQL 下钻，不能虚构 Python 任务。
 可额外输出 next_action；系统会按实际前置检查、Schema 和 SQL 节点归一化，不能跳过安全检查。
 以上等级决定分析深度；最终是否调用 SQL Reviewer 由 SQL 生成后的确定性 Risk Scorer 决定，复杂 SQL 可提升审查强度。
 不得规划不存在的字段（例如无浏览事件时不能拆流量/转化率）。简单查询避免额外审查；有歧义时提高复杂度。只输出合法 JSON。"""
@@ -75,14 +74,25 @@ INITIAL_PLAN_TEMPLATE = """今天（Asia/Shanghai）：{today}
 
 PYTHON_SQL_CONTRACTS = {
     "group_significance_test": (
-        "SQL 只负责抽样本，不做显著性结论。返回已完成订单的订单级数据，"
-        "每个 order_id 恰好一行，列名必须为 order_id、channel、order_amount；"
-        "order_amount=SUM(order_items.quantity*order_items.unit_price)。"
-        "不要只返回渠道均值/总额，不要在 SQL 中计算 p 值。"
+        "SQL 只负责抽独立观测样本，不做显著性结论。根据下方变量绑定及语义指标口径，"
+        "每个独立观测恰好一行，列名必须为 observation_id、group、value。"
+        "observation_id 必须是订单/用户等真实独立观测的唯一键，绝不能用分组字段代替；"
+        "SQL 不得只按 group 分组，每组必须保留多个原始观测。"
+        "若已验证变量绑定含 controls，逐项输出对应控制字段，列名必须与绑定的 column_alias 完全相同；"
+        "无 controls 时不得自行加入控制变量。"
+        "如果指标是聚合指标，按其业务粒度先聚合到每个观测，再输出样本。"
+        "不要只返回分组均值/总额，不要在 SQL 中计算 p 值。"
     ),
     "correlation_regression": (
-        "SQL 返回同一日期粒度的配对数据，每天恰好一行，列名必须为 date、ad_spend、revenue。"
-        "广告投入与销售额先分别按日期聚合再关联，避免 JOIN 膨胀；不得伪造 ad_spend。"
+        "SQL 返回同一观测粒度的配对数据，每个独立观测恰好一行，"
+        "列名必须为 observation_id、x、y。依照下方变量绑定选择实际数据源；"
+        "不同表的聚合指标先各自按共同观测键聚合再关联，避免 JOIN 膨胀。"
+        "没有可核实的共同观测键时不能伪造配对关系。"
+    ),
+    "chi_square_independence_test": (
+        "SQL 返回独立观测级的两个分类变量，每个观测恰好一行，"
+        "列名必须为 observation_id、x_category、y_category。"
+        "不要编码类别为数字或只返回已汇总列联表；Python 负责卡方统计量和 p 值。"
     ),
 }
 
@@ -141,6 +151,7 @@ REVIEW_SYSTEM = """你是资深 SQL 审查员（SQL Reviewer）。你的任务�
 8. 比率 / 占比 / 平均的分母定义是否正确（分母是否该过滤状态、是否该去重）
 9. GROUP BY 是否遗漏了 SELECT 中的非聚合列，或含有多余分组
 10. 是否遵守匹配到的业务指标公式、默认过滤、维度及业务规则；无匹配时不要臆造业务定义
+11. 若下游是 Python 统计检验，SQL 只需返回约定的独立观测级样本；不应要求 SQL 自己计算 p 值或相关系数。分类变量不能编码后用 Pearson 相关。
 
 只输出一个 JSON，不要输出任何其他内容：
 {"approved": true, "issues": []}
@@ -163,6 +174,9 @@ REVIEW_TEMPLATE = """用户问题：{question}
 匹配到的业务语义（无匹配则为空）：
 {semantic_context}
 
+下游统计任务与 SQL 样本契约（无任务则为空）：
+{python_task_context}
+
 待审查的 SQL：
 {sql}
 
@@ -173,6 +187,7 @@ REVIEW_TEMPLATE = """用户问题：{question}
 # ---------------------------------------------------------------------------
 CHECK_RESULT_SYSTEM = """你是 SQL 执行结果的质检员。SQL 已经成功执行，但「执行成功」不等于「结果正确」。
 请根据用户问题、SQL、确定性规则报告和实际返回结果，判断结果在语义上是否合理。
+若存在下游 Python 统计任务，SQL 结果只需满足对应独立观测级样本契约；不能因为 SQL 未计算统计量或 p 值就判为异常。分类变量与数值变量应做组间检验，不要建议将类别编码后计算 Pearson 相关。
 
 重点检查：
 1. 结果是否为空：若问题明确要求数据但结果为空，可能过滤条件（时间/状态）有误
@@ -180,7 +195,7 @@ CHECK_RESULT_SYSTEM = """你是 SQL 执行结果的质检员。SQL 已经成功�
 3. 数值量级是否异常：数量级明显不合理，可能是 JOIN 导致数据膨胀、或漏了去重
 4. 有界占比是否超过 100%，留存率是否超出 [0,1]；同比、环比、增长率和变化率是有符号变化，负值或超过 100% 本身不是异常
 5. 金额是否出现无业务依据的明显负值
-6. 结果粒度是否与问题一致：问题要求按「渠道/月份」分组，结果却一行一个用户/订单
+6. 结果粒度是否与下游动作一致：描述性分组问题需按渠道/月份聚合；统计检验必须保留订单/用户等独立观测级样本，不能提前聚合为每渠道一行
 7. 时间范围是否覆盖了问题要求的时间窗口
 8. 统计口径是否合理（如「付费用户数」应为去重后的数量）
 9. 总量与分组加总是否一致、是否存在明显重复
@@ -195,6 +210,9 @@ CHECK_RESULT_SYSTEM = """你是 SQL 执行结果的质检员。SQL 已经成功�
 """
 
 CHECK_RESULT_TEMPLATE = """用户问题：{question}
+
+下游统计任务与 SQL 样本契约（无任务则为空）：
+{python_task_context}
 
 执行的 SQL：
 {sql}
@@ -282,7 +300,7 @@ ANALYZE_SYSTEM = """你是资深数据分析师。请根据完整的多轮 SQL �
 3. 清楚区分“数据直接证明”“由数据推断”和“数据暂不支持”，不要把相关性写成因果。
 4. 若做了指标拆解，说明哪个因子影响最大；若做了维度下钻，指出贡献最大的维度。
 5. 不得编造证据链之外的数字。无法计算贡献率时，不要声称“贡献了 X%”。
-6a. 若提供了 Python 统计检验结果，须引用检验方法、样本量、p 值和区间；若状态不是 ok，禁止声称“显著”或“相关”。
+6a. 若提供了 Python 统计检验结果，须引用实际使用的检验方法、样本量、p 值及可用的效应量/区间；卡方可报告 Cramér's V，稀疏 2×2 使用 Fisher 时不得称其 p 值为渐近卡方 p 值。分类 × 数值的回归系数是相对基准组的差异；只有 regression.adjusted_for 非空时才称“控制了其他因素”，且须说明具体字段。此时结论应以 regression.omnibus_group_test 的调整后 p 值为准，不得把未调整 ANOVA/Kruskal 的显著性说成调整后显著。HC3 系数区间是近似的、多组比较未校正。若状态不是 ok，禁止声称“显著”或“相关”。分类 × 数值问题不能声称算出了类别编码后的 Pearson 相关。
 6. 若 schema 缺少完成归因所需的流量、曝光等数据，在结尾简短说明限制和建议补充的数据。
 7. 避免只写“最高/最低”的表格描述，结论应直接回应原始问题。
 """

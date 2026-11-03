@@ -24,8 +24,11 @@ Policy 的决策轨迹保存在 `policy_trace`；实际动作、工具调用和 
 
 Planner 对需要统计推断的问题输出 `python_task` 和 `follow_up_action: "python_analysis"`。实际路径先走 `check_tool_inputs` 检查源字段，再由 SQL 返回规定粒度的数据，Result Validator 通过后才进入固定的 Python 工具。不会执行模型生成的 Python 代码。
 
-- “不同渠道的客单价差异显著吗？”：SQL 返回每个已完成订单的 `order_id, channel, order_amount`；Python 对订单级样本执行可复现的置换单因素 ANOVA、置换 Kruskal–Wallis，并提供最高/最低均值渠道差异的探索性 bootstrap 95% 区间。渠道汇总均值或重复订单号会反馈给 SQL 节点限次修复；每组少于 5 笔则停止并说明样本不足。
-- “广告投入和销售额有没有关系？”：先检查是否存在 `ad_spend` 和日期字段。若有，SQL 分别按日聚合投入和销售额并配对，Python 计算 Pearson 相关、简单回归、置换 p 值和 bootstrap 斜率区间；至少需要 10 个不同日期。当前示例库没有 `ad_spend`，会在 SQL 生成前明确报告缺失，不会臆造投入数据。
+- “不同渠道的客单价差异显著吗？”：先将“渠道”识别为分类变量、“客单价”识别为数值指标；SQL 按指标口径返回每个独立订单的 `observation_id, group, value`，Python 执行置换单因素 ANOVA、置换 Kruskal–Wallis 和探索性 bootstrap 区间。分组汇总均值或重复观测 ID 会反馈给 SQL 节点限次修复；每组少于 5 个观测则说明样本不足。
+- 分类 × 数值检验同时返回哑变量线性回归：以一个分组为基准，报告其他组的差值、HC3 稳健标准误、近似 95% 区间，以及置换部分 F 检验。若用户明确要求“控制 age 后比较 channel 与 revenue”，Planner 可指定 `stat_variables.controls`；前置检查必须将控制变量绑定到真实字段，SQL 才能以 `control_numeric_1` / `control_category_1` 列提供观测级数据。未请求或未找到控制字段时，绝不把未调整结论称为“调整后”。最多支持 3 个控制字段；这仍是观测性关联分析，不证明因果。
+- “广告投入和销售额有没有关系？”：先检查两个数值变量在当前 schema/语义配置中能否定位，并确定共同观测粒度；SQL 返回 `observation_id, x, y` 配对样本，Python 计算 Pearson 相关、简单回归、置换 p 值和 bootstrap 斜率区间；至少需要 10 个独立观测。示例库没有广告投入数据时会在 SQL 生成前说明缺少变量，不臆造数据。相同工具也能处理其他数值变量，不依赖广告字段。
+- “渠道与客户分群是否有关联？”：两个分类变量走卡方独立性检验。SQL 返回 `observation_id, x_category, y_category` 独立观测，Python 计算列联表、卡方统计量、Cramér's V 和 p 值；稀疏 2×2 表自动改用双侧 Fisher 精确检验，其余使用置换卡方 p 值。关联不等于因果。
+- 对统计问题，SQL 只负责取独立观测级样本，不负责计算 p 值。若误按渠道汇总成每组一行，结果质检会确定性地拒绝并要求修复 SQL；不会把分类渠道编码后计算 Pearson 相关。
 
 统计工具固定随机种子（999 次置换/重采样）。检验基于观测样本，相关不等于因果；渠道最高/最低组是事后选出的，区间只作探索性描述。统计结果和限制在界面与命令行中可审计，最终 LLM 只负责解释这些结果。
 
@@ -62,7 +65,7 @@ SQL 审查分三层：
 - ✅ 自主归因分析：从核心指标出发，自动拆指标、提出下一问题并继续查询
 - ✅ 多轮证据链：每轮问题、SQL、结果、候选取舍与 Analyzer 决策均可审计
 - ✅ 防失控机制：去重追问、拦截缺字段候选、默认最多深挖 3 轮（可配置 0～5），后续失败时用已有证据降级总结
-- ✅ Tool Router：按需将订单级/日级 SQL 数据交给受控 Python 统计工具，缺字段时提前停止
+- ✅ Tool Router：依据真实表结构和语义指标，把分类 × 数值路由到组间检验、数值 × 数值路由到相关回归、分类 × 分类路由到卡方独立性检验；SQL 按统一观测列契约取样，缺变量时提前停止
 - ✅ 风险驱动的 SQL 语义审查：低风险跳过 LLM Reviewer，中高风险按需复核
 - ✅ SQL 安全校验 + 编译校验：只允许单条 `SELECT`，表 / 列 / 语法错误确定性拦截
 - ✅ 执行结果质检：成功执行后再次校验结果合理性
@@ -101,7 +104,7 @@ python -m src.schema_linking --db data/ecommerce.db --rebuild
 2. 复制 `semantic_configs/game_example.yaml` 作为模板，填写该库真实的表/字段别名、指标公式、维度和业务规则；将 `SEMANTIC_CONFIG_PATH` 指向新 YAML（相对项目根目录或绝对路径）。
 3. 用 `load_semantic_config(path, catalog=build_schema_catalog(db_path), strict_schema=True)` 检查引用。缺失字段或表会抛出明确错误；非严格模式给出 warning 并在匹配时跳过不可用指标。
 
-设 `SEMANTIC_CONFIG_PATH=none` 可禁用语义配置：系统仍发现真实 schema、采样值并生成 SQL，但不提供受治理的业务指标。配置文件不存在会明确报错，不会静默使用错误业务口径。示例游戏配置只是迁移范例，需和实际游戏库的表/字段对应。现有 Python 显著性/相关性工具仍有电商示例列契约，`workflow_planner.py` 中保留了对应自然语言触发词；它们不是 Semantic Layer 指标定义，跨域使用统计工具时需要另行适配。
+设 `SEMANTIC_CONFIG_PATH=none` 可禁用语义配置：系统仍发现真实 schema、采样值并生成 SQL，但不提供受治理的业务指标。配置文件不存在会明确报错，不会静默使用错误业务口径。示例游戏配置只是迁移范例，需和实际游戏库的表/字段对应。Python 统计工具使用通用观测列契约；跨域迁移时应在语义配置中添加用户自然语言与真实字段/指标的别名，不能把缺失数据当成已存在。仅用于部分数据库的字段别名可标记 `optional: true`，字段不存在时不会被绑定，也不会造成全局 schema 警告。
 
 ## Evaluation
 
