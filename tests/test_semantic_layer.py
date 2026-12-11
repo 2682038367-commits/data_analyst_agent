@@ -66,14 +66,14 @@ class SemanticLayerTests(unittest.TestCase):
         self.assertIn("valid_order", [item["id"] for item in links["business_rule_links"]])
         self.assertEqual("orders.channel", links["dimension_links"][0]["field"])
         context = render_semantic_context(links["semantic_links"])
-        generate = prompts.GENERATE_SQL_TEMPLATE.format(
-            schema="orders", semantic_context=context, original_question="客单价",
+        query_context = prompts.SQL_QUERY_CONTEXT_TEMPLATE.format(
+            dialect="SQLite", schema="orders", semantic_context=context, original_question="客单价",
             initial_plan="", python_task_context="", question="客单价",
-            analysis_context="", error_feedback="",
         )
+        generate = prompts.GENERATE_SQL_TEMPLATE.format(query_context=query_context,
+                                                        analysis_context="", error_feedback="")
         review = prompts.REVIEW_TEMPLATE.format(
-            question="客单价", schema="orders", semantic_context=context,
-            python_task_context="无", sql="SELECT 1"
+            query_context=query_context, prior_queries="[]", sql="SELECT 1",
         )
         for rendered in (generate, review):
             self.assertIn("gmv / paid_order_count", rendered)
@@ -132,30 +132,56 @@ class SemanticLayerTests(unittest.TestCase):
         self.assertEqual([], links["metric_links"])
         self.assertTrue(links["semantic_warnings"])
 
-    def test_runtime_nodes_receive_matched_semantics(self) -> None:
+    def test_runtime_nodes_share_business_rules_and_repair_with_audit(self) -> None:
         links = link_schema("各渠道客单价", self.catalog, semantic_layer=self.layer)
         calls = []
+        source = (" FROM orders o JOIN order_items oi ON o.order_id = oi.order_id"
+                  " WHERE o.status = '已完成' GROUP BY o.channel")
+        first_sql = "SELECT o.channel, AVG(oi.unit_price) AS aov" + source
+        next_sql = ("SELECT o.channel, SUM(oi.quantity * oi.unit_price)"
+                    " / NULLIF(COUNT(DISTINCT o.order_id), 0) AS aov") + source
+        issue = "客单价需要用去重订单数作为分母"
 
         class FakeLLM:
             def invoke(self, messages):
-                calls.append(messages[1].content)
+                calls.append((messages[0].content, messages[1].content))
                 if "SQL 审查员" in messages[0].content:
+                    if len(calls) == 2:
+                        return SimpleNamespace(content=f'{{"approved":false,"issues":["{issue}"]}}')
                     return SimpleNamespace(content='{"approved":true,"issues":[]}')
-                return SimpleNamespace(content="SELECT 1")
+                return SimpleNamespace(content=first_sql if len(calls) == 1 else next_sql)
 
-        state = default_state("各渠道客单价")
+        state = default_state("2024 年客单价为何变化？")
+        state.update(followup_question="比较各渠道客单价", analysis_depth=1,
+                     schema=render_linked_schema(self.catalog, links),
+                     initial_plan={"metric_definition": "已完成订单"},
+                     analysis_evidence=[{"sql": "SELECT '2024' AS baseline_year",
+                                         "rows": [{"sample_only_in_generator": 1}]}])
         with (
             patch.object(graph, "_get_llm", return_value=FakeLLM()),
             patch.object(graph, "resolve_question_semantics", return_value=links["semantic_links"]),
-            patch.object(graph, "compact_schema", return_value="orders(order_id, status, channel)"),
+            patch.object(graph, "get_connection", side_effect=lambda: sqlite3.connect(self.db)),
         ):
-            graph.generate_sql(state)
-            graph._llm_review_sql(state["question"], "orders", "SELECT 1",
-                                  semantic_context=render_semantic_context(links["semantic_links"]))
-        self.assertEqual(len(calls), 2)
-        for prompt in calls:
+            for node in (graph.generate_sql, graph.review_sql, graph.repair_sql,
+                         graph.generate_sql, graph.review_sql):
+                state.update(graph.tracked_action(node.__name__, node)(state))
+
+        self.assertEqual(len(calls), 4)
+        for system_prompt, prompt in calls:
+            self.assertIn(prompts.SQL_BUSINESS_CHECKLIST, system_prompt)
             self.assertIn("gmv / paid_order_count", prompt)
             self.assertIn("orders.status = '已完成'", prompt)
+            self.assertIn("2024 年客单价为何变化？", prompt)
+            self.assertIn("比较各渠道客单价", prompt)
+            self.assertIn("SELECT '2024' AS baseline_year", prompt)
+        self.assertIn("sample_only_in_generator", calls[0][1])
+        self.assertNotIn("sample_only_in_generator", calls[1][1])
+        self.assertIn(issue, calls[2][1])
+        self.assertIsNone(state["feedback"])
+        self.assertEqual(state["previous_failures"][0]["sql"], first_sql)
+        self.assertEqual(state["previous_failures"][0]["retry"], 0)
+        self.assertEqual(state["sql_history"][-1]["sql"], next_sql)
+        self.assertEqual(state["sql_history"][-1]["retry"], 1)
 
     def test_game_config_switches_domain_without_ecommerce_metrics(self) -> None:
         game_db = Path(self.temp.name) / "game.db"

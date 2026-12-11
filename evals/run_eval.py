@@ -13,6 +13,7 @@ import argparse
 import hashlib
 import json
 import platform
+import statistics
 import subprocess
 import sys
 import time
@@ -25,6 +26,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from langchain_core.messages import HumanMessage, SystemMessage  # noqa: E402
+from openai import APIError  # noqa: E402
 
 from src import graph  # noqa: E402
 from src.config import (
@@ -137,6 +139,39 @@ def _run_full(question: str) -> Dict[str, Any]:
     return {**state, "steps": steps}
 
 
+def _run_sql_loop(question: str) -> Dict[str, Any]:
+    """Run the SQL stage with risk-based review and a fixed retry budget."""
+    state = _prepare_state(question)
+    attempts = []
+    last_feedback = None
+    for retry in range(max(1, MAX_RETRIES)):
+        state["retry_count"] = retry
+        state.update(graph.generate_sql(state))
+        state.update(graph.assess_sql_risk(state))
+        if state["sql_risk"]["requires_llm_review"]:
+            state.update(graph.review_sql(state))
+        if not state.get("feedback"):
+            state.update(graph.execute_sql(state))
+
+        feedback = state.get("feedback")
+        attempts.append({"sql": state["sql_query"], "feedback": feedback})
+        if not feedback or feedback == last_feedback:
+            break
+        last_feedback = feedback
+    return {**state, "sql_attempts": attempts, "execution_error": state.get("feedback")}
+
+
+def _score_candidate(sql: str, gold_rows, gold_columns) -> Tuple[bool, str]:
+    safe, reason = graph.check_sql_safe(sql)
+    if not safe:
+        return False, reason
+    try:
+        rows, columns = _execute(sql)
+    except Exception as exc:  # noqa: BLE001
+        return False, str(exc)
+    return results_equivalent(gold_rows, gold_columns, rows, columns)
+
+
 def _primary_result(result: Dict[str, Any]) -> Tuple[str, List[Dict[str, Any]], List[str]]:
     evidence = result.get("analysis_evidence") or []
     if evidence:
@@ -197,24 +232,34 @@ def evaluate_case(
 ) -> Dict[str, Any]:
     started = time.perf_counter()
     gold_rows, gold_columns = _execute(case["gold_sql"])
+    sql_loop_started = time.perf_counter()
     runner = {
         "baseline": _run_baseline,
         "reviewer": _run_reviewer,
         "full": _run_full,
+        "sql-loop": _run_sql_loop,
     }[mode]
 
     error = None
     result: Dict[str, Any] = {}
     try:
         result = runner(case["question"])
+    except APIError as exc:
+        if mode == "sql-loop":
+            status = getattr(exc, "status_code", None)
+            raise RuntimeError(f"模型 API 调用失败（{type(exc).__name__}, HTTP {status}）；已完成的明细已保存。") from None
+        error = f"{type(exc).__name__}: {exc}"
     except Exception as exc:  # noqa: BLE001
         error = f"{type(exc).__name__}: {exc}"
+    sql_loop_latency = time.perf_counter() - sql_loop_started
 
     candidate_sql, candidate_rows, candidate_columns = _primary_result(result)
     execution_success = False
     execution_error = error or result.get("execution_error")
     safe, safety_reason = graph.check_sql_safe(candidate_sql)
-    if not safe:
+    if mode == "sql-loop":
+        execution_success = not execution_error and result.get("query_result") is not None
+    elif not safe:
         execution_error = execution_error or safety_reason
     else:
         try:
@@ -255,6 +300,18 @@ def evaluate_case(
                 break
 
     candidate_answer = str(result.get("answer") or "")
+    sql_loop_metrics = {}
+    if mode == "sql-loop":
+        attempts = result.get("sql_attempts") or []
+        first_sql = attempts[0]["sql"] if attempts else ""
+        first_correct, first_reason = _score_candidate(first_sql, gold_rows, gold_columns)
+        sql_loop_metrics = {
+            "first_sql": first_sql,
+            "first_sql_semantic_correct": first_correct,
+            "first_sql_semantic_reason": first_reason,
+            "sql_repair_count": max(0, len(attempts) - 1),
+            "sql_attempts": attempts,
+        }
     answer_judgement = None
     if judge_answers:
         try:
@@ -290,10 +347,13 @@ def evaluate_case(
             answer_judgement["reason"] if answer_judgement is not None else None
         ),
         "candidate_answer": candidate_answer,
-        "latency_seconds": round(time.perf_counter() - started, 4),
+        "latency_seconds": round(
+            sql_loop_latency if mode == "sql-loop" else time.perf_counter() - started, 4,
+        ),
         "error": execution_error,
         "steps": result.get("steps"),
         "analysis_depth": result.get("analysis_depth", 0),
+        **sql_loop_metrics,
     }
 
 
@@ -310,6 +370,15 @@ def validate_gold_cases(cases: Sequence[Dict[str, Any]]) -> None:
                 failures.append(f"{case['id']}: 未返回结果列")
             elif not rows and not case.get("allow_empty", False):
                 failures.append(f"{case['id']}: gold SQL 返回空结果")
+            if "counterexample_sql" in case:
+                wrong_sql = case["counterexample_sql"]
+                valid, reason = graph.check_sql_safe(wrong_sql)
+                if not valid:
+                    failures.append(f"{case['id']}: 反例 SQL 不安全：{reason}")
+                    continue
+                wrong_rows, wrong_columns = _execute(wrong_sql)
+                if results_equivalent(rows, columns, wrong_rows, wrong_columns)[0]:
+                    failures.append(f"{case['id']}: 测试数据无法区分 gold SQL 和反例 SQL")
         except Exception as exc:  # noqa: BLE001
             failures.append(f"{case['id']}: {type(exc).__name__}: {exc}")
     if failures:
@@ -342,10 +411,17 @@ def write_summary(path: Path, mode: str, summary: Dict[str, Any]) -> None:
         f"- Answer Accuracy: {_format_accuracy(summary['answer_accuracy'])}",
         f"- Latency p50/p95: {summary['latency_seconds']['p50']}s / "
         f"{summary['latency_seconds']['p95']}s",
+    ]
+    if "first_sql_accuracy" in summary:
+        markdown.extend([
+            f"- First SQL Accuracy: {summary['first_sql_accuracy']:.1%}",
+            f"- Mean SQL Repairs: {summary['mean_sql_repairs']:.2f}",
+        ])
+    markdown.extend([
         "",
         "| Category | N | Execution | Semantic | Answer |",
         "|---|---:|---:|---:|---:|",
-    ]
+    ])
     for category, values in summary["by_category"].items():
         def pct(value: Any) -> str:
             return "N/A" if value is None else f"{value * 100:.1f}%"
@@ -392,6 +468,7 @@ def build_manifest(
         "max_analysis_depth": MAX_ANALYSIS_DEPTH,
         "benchmark": str(benchmark_path),
         "benchmark_sha256": hashlib.sha256(benchmark_path.read_bytes()).hexdigest(),
+        "prompts_sha256": hashlib.sha256(Path(graph.prompts.__file__).read_bytes()).hexdigest(),
         "git_commit": commit,
         "git_dirty": dirty,
         "python": platform.python_version(),
@@ -405,7 +482,7 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         default=ROOT / "evals" / "benchmark.jsonl",
     )
-    parser.add_argument("--mode", choices=("baseline", "reviewer", "full"))
+    parser.add_argument("--mode", choices=("baseline", "reviewer", "full", "sql-loop"))
     parser.add_argument("--limit", type=int)
     parser.add_argument("--category", action="append", default=[])
     parser.add_argument("--case-id", action="append", default=[])
@@ -439,6 +516,7 @@ def main() -> None:
         return
     if not args.mode:
         raise SystemExit("--mode 是必填项，除非使用 --validate-only")
+    judge_answers = args.mode != "sql-loop" and not args.skip_answer_judge
 
     timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     output = args.output or ROOT / "evals" / "results" / f"{args.mode}-{timestamp}.jsonl"
@@ -446,7 +524,7 @@ def main() -> None:
     manifest = build_manifest(
         benchmark_path=args.benchmark,
         mode=args.mode,
-        judge_answers=not args.skip_answer_judge,
+        judge_answers=judge_answers,
         case_count=len(cases),
     )
     output.with_suffix(".manifest.json").write_text(
@@ -460,7 +538,7 @@ def main() -> None:
             record = evaluate_case(
                 case,
                 mode=args.mode,
-                judge_answers=not args.skip_answer_judge,
+                judge_answers=judge_answers,
             )
             records.append(record)
             handle.write(json.dumps(record, ensure_ascii=False) + "\n")
@@ -473,6 +551,9 @@ def main() -> None:
             )
 
     summary = build_summary(records)
+    if args.mode == "sql-loop" and records:
+        summary["first_sql_accuracy"] = sum(record["first_sql_semantic_correct"] for record in records) / len(records)
+        summary["mean_sql_repairs"] = statistics.fmean(record["sql_repair_count"] for record in records)
     write_summary(output, args.mode, summary)
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     print(f"实验配置: {output.with_suffix('.manifest.json')}")

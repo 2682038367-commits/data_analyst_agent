@@ -4,6 +4,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from .monthly_yoy import monthly_gmv_yoy_year
+
 TASK_ALIASES = {
     "metric_query": "lookup", "trend_analysis": "trend",
     "anomaly_diagnosis": "root_cause", "attribution_analysis": "root_cause",
@@ -115,6 +117,13 @@ def normalize_workflow_plan(raw: Any, *, question: str = "", max_depth: int = 3)
     elif statistical_question:
         plan["needs_drilldown"] = False
         plan["needs_attribution"] = False
+    calendar_yoy = monthly_gmv_yoy_year(question) is not None
+    if calendar_yoy:
+        # This query has a fixed output grain and two defined comparison windows.
+        level = 2
+        plan.update(task_type="trend", complexity=2, level="L2", needs_sql_review=True, needs_drilldown=False,
+                    needs_attribution=False, needs_python=False, python_task="none",
+                    follow_up_action=None)
     if level == 0:
         for key in tuple(plan):
             if key.startswith("needs_"):
@@ -130,6 +139,8 @@ def normalize_workflow_plan(raw: Any, *, question: str = "", max_depth: int = 3)
     else:
         budget = {0: 0, 1: 2, 2: 4, 3: 12}[level]
     if plan["needs_drilldown"] and plan["max_depth"]:
+        budget = max(budget, 4)
+    if calendar_yoy:
         budget = max(budget, 4)
     plan["max_tool_calls"] = budget
     plan["need_review"] = plan["needs_sql_review"]

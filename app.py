@@ -1,260 +1,227 @@
-"""Streamlit 交互界面：输入问题 → 展示 SQL / 结果 / 图表 / 回答。"""
+"""Streamlit workspace for the LangGraph data-analysis agent."""
 from __future__ import annotations
 
-from typing import Any, Dict, List
+from typing import Any
 
-import pandas as pd
 import streamlit as st
 
 from src.config import (
-    DB_PATH, LLM_API_KEY, LLM_AVAILABLE, LLM_BASE_URL, LLM_FALLBACK_API_KEY,
-    LLM_FALLBACK_MODEL, LLM_KEY_HINT, LLM_MODEL, LLM_PROVIDER,
+    DB_BACKEND, DB_PATH, MYSQL_DATABASE, MYSQL_HOST, MYSQL_PORT,
+    LLM_API_KEY, LLM_AVAILABLE, LLM_BASE_URL, LLM_FALLBACK_API_KEY,
+    LLM_FALLBACK_MODEL, LLM_KEY_HINT, LLM_MODEL, LLM_PROVIDER, UI_ALLOW_SERVER_LLM,
 )
+from src.conversation import ConversationInput, last_successful_analysis
 from src.db import get_table_schema, init_db, list_tables
 from src.graph import run_agent
+from src.llm_runtime import PROVIDER_DEFAULTS, personal_llm_settings
 from src.progress import summarize_progress
-from src.viz import build_figure
-
-st.set_page_config(page_title="LangGraph SQL Agent", page_icon="🛢️", layout="wide")
-
-# 首次启动自动建表 + 灌入示例数据
-init_db()
+from src.ui import apply_theme, format_run_error, render_header, render_result
 
 
-def render_result(result: Dict[str, Any], steps: List[str]) -> None:
-    with st.expander("🔍 Agent 执行流程", expanded=False):
-        st.write(" → ".join(steps))
-        issues = result.get("review_issues")
-        if issues:
-            st.markdown("**审查/质检发现的问题：**")
-            for i in issues:
-                st.markdown(f"- {i}")
-        history = result.get("validation_history") or []
-        if history:
-            st.markdown("**Result Validator 回溯历史：**")
-            for attempt in history:
-                messages = "；".join(
-                    str(item.get("message", "未知异常"))
-                    for item in attempt.get("issues", [])
-                )
-                st.markdown(f"- 第 {attempt.get('retry', 0) + 1} 次结果：{messages}")
+st.set_page_config(page_title="Data Analyst · 智能分析工作台", page_icon="📊", layout="wide",
+                   initial_sidebar_state="expanded")
+apply_theme()
 
-    risk = result.get("sql_risk") or {}
-    if risk:
-        with st.expander("⚖️ SQL Risk Scorer", expanded=False):
-            st.caption(f"当前风险：{risk.get('tier', 'unknown')} · {risk.get('score', 0)} 分")
-            for feature in risk.get("features") or []:
-                st.markdown(f"- +{feature.get('points', 0)} {feature.get('detail', '')}")
-            history = result.get("sql_risk_history") or []
-            if len(history) > 1:
-                st.caption(f"本次共评估 {len(history)} 条候选 SQL（含重试和下钻）")
+# SQLite 演示库可初始化；MySQL 只验证连接，不修改业务库。
+try:
+    init_db()
+except Exception as exc:  # noqa: BLE001
+    st.error(f"数据库连接失败：{exc}")
+    st.stop()
 
-    schema_links = result.get("schema_links") or {}
-    if schema_links:
-        with st.expander("🔗 Schema Linking", expanded=False):
-            st.markdown("**关联表：** " + ", ".join(schema_links.get("tables") or []))
-            columns = schema_links.get("columns") or []
-            if columns:
-                st.markdown("**命中字段：**")
-                for column in columns:
-                    st.markdown(
-                        f"- `{column.get('name')}` · {column.get('reason', '')}"
-                    )
-            for value in schema_links.get("value_links") or []:
-                st.markdown(
-                    f"- 值链接：`{value.get('mention')}` → "
-                    f"`{value.get('column')}`"
-                )
-            for join in schema_links.get("join_paths") or []:
-                st.markdown(
-                    f"- JOIN：`{join.get('from_table')}.{join.get('from_column')}` = "
-                    f"`{join.get('to_table')}.{join.get('to_column')}`"
-                )
-            for metric in schema_links.get("metric_links") or []:
-                st.markdown(
-                    f"- 指标：**{metric.get('name')}** = `{metric.get('formula')}`"
-                )
-
-    workflow_plan = result.get("workflow_plan") or {}
-    if workflow_plan:
-        with st.expander("🧭 Workflow Planner", expanded=False):
-            st.caption(f"分析等级：{workflow_plan.get('level', '未知')} · 最大下钻：{workflow_plan.get('max_depth', 0)} 轮")
-            st.json(workflow_plan)
-            st.caption(f"SQL 动作：{result.get('tool_calls_used', 0)} / {workflow_plan.get('max_tool_calls', 0)}")
-
-    python_result = result.get("python_insights") or {}
-    if python_result:
-        with st.expander("🐍 Python 统计分析", expanded=python_result.get("status") == "ok"):
-            st.json(python_result)
-
-    initial_plan = result.get("initial_plan") or {}
-    if initial_plan:
-        labels = {
-            "metric_query": "指标查询",
-            "trend_analysis": "趋势分析",
-            "anomaly_diagnosis": "异常诊断",
-            "attribution_analysis": "归因分析",
-            "user_segmentation": "用户分群",
-            "funnel_retention": "漏斗 / 留存分析",
-        }
-        st.markdown(
-            "**🧭 分析计划** · "
-            + labels.get(initial_plan.get("question_type"), "指标查询")
-        )
-        if initial_plan.get("metric_definition"):
-            st.caption(f"指标口径：{initial_plan['metric_definition']}")
-        if initial_plan.get("decomposition"):
-            st.caption(f"拆解路径：{initial_plan['decomposition']}")
-        status_labels = {"pending": "待执行", "completed": "已完成", "skipped": "已跳过", "failed": "失败", "superseded": "已改选"}
-        for step in result.get("plan_steps") or initial_plan.get("steps") or []:
-            status = status_labels.get(step.get("status", "pending"), "待执行")
-            st.markdown(f"- {step.get('id')}: {step.get('question')} ({status})")
-        for limitation in initial_plan.get("limitations") or []:
-            st.caption(f"数据限制：{limitation}")
-
-    trace = result.get("analysis_trace") or []
-    if trace:
-        with st.expander("🧠 Analyzer 决策轨迹", expanded=False):
-            for decision in trace:
-                followup = decision.get("followup_question")
-                st.markdown(
-                    f"**第 {decision.get('round')} 轮**："
-                    f"{decision.get('rationale', '')}"
-                )
-                if followup:
-                    gain = decision.get("information_gain")
-                    if gain is not None:
-                        st.caption(f"相对信息增益：{gain}/5")
-                    st.markdown(f"下一步查询：{followup}")
-                for candidate in decision.get("considered_candidates") or []:
-                    if not candidate.get("selected"):
-                        st.caption(
-                            f"未选：{candidate.get('question')}；"
-                            f"{candidate.get('reason', '信息增益较低')}"
-                        )
-
-    policy_trace = result.get("policy_trace") or []
-    if policy_trace:
-        with st.expander("🧭 Policy 动作路由", expanded=False):
-            st.caption(
-                f"任务：{result.get('task_type', '')} · "
-                f"复杂度：L{result.get('complexity', 0)} · "
-                f"SQL 工具调用：{result.get('tool_calls_used', 0)}/{result.get('max_tool_calls', 0)}"
-            )
-            score = result.get("confidence", 0.0)
-            failures = len(result.get("previous_failures") or [])
-            st.caption(
-                f"证据充分度：{score:.2f}（规则评分，非统计概率） · "
-                f"失败记录：{failures} 次"
-            )
-            for decision in policy_trace:
-                st.markdown(
-                    f"- `{decision.get('after', '')}` → "
-                    f"`{decision.get('next_action', '')}` "
-                    f"（充分度 {decision.get('confidence', 0):.2f}，"
-                    f"剩余 SQL 动作 {decision.get('remaining_calls', 0)}）"
-                )
-                if decision.get("reason"):
-                    st.caption(decision["reason"])
-
-    evidence = result.get("analysis_evidence") or []
-    display_rows = result.get("query_result")
-    display_columns = result.get("columns") or []
-    if evidence:
-        st.markdown("**🧭 自主分析证据链**")
-        for item in evidence:
-            with st.expander(
-                f"第 {item.get('round')} 轮：{item.get('question', '')}",
-                expanded=len(evidence) == 1,
-            ):
-                st.code(item.get("sql") or "", language="sql")
-                item_rows = item.get("rows") or []
-                item_columns = item.get("columns") or []
-                if item_rows and item_columns:
-                    st.dataframe(
-                        pd.DataFrame(item_rows, columns=item_columns),
-                        use_container_width=True,
-                    )
-                if item.get("truncated"):
-                    st.caption(f"仅展示前 {len(item_rows)} 行，共 {item.get('row_count')} 行")
-        display_rows = evidence[-1].get("rows") or []
-        display_columns = evidence[-1].get("columns") or []
-    else:
-        sql = result.get("sql_query")
-        if sql:
-            st.markdown("**🧩 生成的 SQL**")
-            st.code(sql, language="sql")
-        if display_rows is not None and display_columns:
-            st.markdown("**📋 查询结果**")
-            st.dataframe(
-                pd.DataFrame(display_rows, columns=display_columns),
-                use_container_width=True,
-            )
-
-    chart = result.get("chart")
-    if chart and chart.get("should_chart") and display_rows and display_columns:
-        try:
-            fig = build_figure(
-                chart,
-                pd.DataFrame(display_rows, columns=display_columns),
-            )
-            st.markdown("**📊 可视化**")
-            st.plotly_chart(fig, use_container_width=True)
-        except Exception as exc:  # noqa: BLE001
-            st.warning(f"图表生成失败：{exc}")
-
-    st.markdown("**💬 回答**")
-    st.markdown(result.get("answer") or "(无回答)")
-
-
-# ---------------------------------------------------------------------------
-# 侧边栏
-# ---------------------------------------------------------------------------
-with st.sidebar:
-    st.header("⚙️ 配置")
-    st.caption(f"供应商：{LLM_PROVIDER}")
-    st.caption(f"模型：`{LLM_MODEL}`")
-    if LLM_PROVIDER == "glm":
-        if LLM_API_KEY and LLM_FALLBACK_API_KEY:
-            st.caption(f"自动回退：DeepSeek / {LLM_FALLBACK_MODEL}")
-        elif LLM_FALLBACK_API_KEY:
-            st.warning("未配置 GLM Key，当前仅使用 DeepSeek")
-        elif LLM_API_KEY:
-            st.caption("未配置 DeepSeek Key，自动回退不可用")
-    st.caption(f"接口：`{LLM_BASE_URL}`")
-    st.caption(f"数据库：`{DB_PATH}`")
-    st.divider()
-    st.subheader("🗄️ 数据表")
-    for t in list_tables():
-        with st.expander(t):
-            st.code(get_table_schema(t), language="text")
-
-# ---------------------------------------------------------------------------
-# 主界面
-# ---------------------------------------------------------------------------
-st.title("🛢️ LangGraph SQL Agent")
-st.caption("用自然语言查询数据库，自动完成 意图识别 → Schema Linking → 问题分类与分析规划 → SQL 审查与执行 → 结果质检 → 按证据下钻 → 总结")
-
+database_label = (f"MySQL · {MYSQL_DATABASE}" if DB_BACKEND == "mysql"
+                  else "SQLite · 电商示例库")
+database_detail = (f"{MYSQL_HOST}:{MYSQL_PORT}/{MYSQL_DATABASE}" if DB_BACKEND == "mysql"
+                   else str(DB_PATH))
 if "messages" not in st.session_state:
     st.session_state.messages = []
 
-for m in st.session_state.messages:
-    with st.chat_message(m["role"]):
-        st.markdown(m["content"])
 
-if prompt := st.chat_input("输入你的问题，例如：2024 年每月销售额是多少？"):
-    if not LLM_AVAILABLE:
-        st.error(f"未检测到 API Key。请配置 {LLM_KEY_HINT} 或 DEEPSEEK_API_KEY。")
+def apply_personal_llm() -> None:
+    """Form callback: save per-session credentials, then clear password widgets."""
+    provider = st.session_state.get("personal_llm_provider", "GLM").lower()
+    previous = st.session_state.get("personal_llm_settings")
+    if previous is not None and previous.provider != provider:
+        previous = None
+    primary_key = st.session_state.get("personal_llm_key_input", "") or (
+        previous.api_key if previous else ""
+    )
+    fallback_key = st.session_state.get("personal_fallback_key_input", "") or (
+        previous.fallback_api_key if previous else ""
+    )
+    model = st.session_state.get(f"personal_model_{provider}", "")
+    try:
+        st.session_state.personal_llm_settings = personal_llm_settings(
+            provider, primary_key, model, fallback_key,
+        )
+    except ValueError as exc:
+        st.session_state.personal_llm_notice = ("error", str(exc))
     else:
-        st.session_state.messages.append({"role": "user", "content": prompt})
+        st.session_state.personal_llm_notice = ("success", "已应用。后续提问使用你自己的 API。")
+    finally:
+        st.session_state.personal_llm_key_input = ""
+        st.session_state.personal_fallback_key_input = ""
+
+
+with st.sidebar:
+    st.markdown('<div class="studio-sidebar-brand">◈ Data Analyst</div>'
+                '<div class="studio-sidebar-kicker">你的只读数据分析工作台</div>',
+                unsafe_allow_html=True)
+    st.caption("当前工作区")
+    st.markdown(f"**{database_label}**")
+    st.divider()
+    st.subheader("模型 API")
+    modes = (["使用平台配置", "使用我的 API"]
+             if UI_ALLOW_SERVER_LLM and LLM_AVAILABLE else ["使用我的 API"])
+    mode = st.radio("模型配置来源", modes, label_visibility="collapsed", key="llm_mode")
+    saved_settings = st.session_state.get("personal_llm_settings")
+    if mode == "使用我的 API":
+        st.caption("Key 仅保存在当前 Streamlit 会话的服务端内存中，不写入项目配置。")
+        st.caption("分析会向所选模型服务发送必要的表结构与查询结果样本。")
+        selected_provider = st.selectbox(
+            "供应商", ["GLM", "DeepSeek"],
+            index=0 if saved_settings is None or saved_settings.provider == "glm" else 1,
+            key="personal_llm_provider",
+        )
+        provider = selected_provider.lower()
+        default_model = PROVIDER_DEFAULTS[provider][1]
+        current_model = (saved_settings.model if saved_settings and saved_settings.provider == provider
+                         else default_model)
+        with st.form("personal_llm_form"):
+            st.text_input("API Key", type="password", key="personal_llm_key_input",
+                          placeholder="留空则保留当前供应商已保存的 Key")
+            st.text_input("模型名称", value=current_model, key=f"personal_model_{provider}")
+            if provider == "glm":
+                st.text_input(
+                    "DeepSeek 回退 Key（可选）", type="password",
+                    key="personal_fallback_key_input",
+                    placeholder="留空则保留已保存的回退 Key",
+                )
+            st.form_submit_button("应用到当前会话", width="stretch", on_click=apply_personal_llm)
+        notice = st.session_state.pop("personal_llm_notice", None)
+        if notice:
+            (st.success if notice[0] == "success" else st.error)(notice[1])
+        if saved_settings:
+            st.caption(f"已配置：{saved_settings.provider.upper()} · {saved_settings.model}")
+            if st.button("清除我的 API 配置", width="stretch"):
+                st.session_state.pop("personal_llm_settings", None)
+                st.rerun()
+        else:
+            st.info("请填写 API Key 并点击应用。")
+    else:
+        st.caption(f"主模型：{LLM_PROVIDER.upper()} · {LLM_MODEL}")
+        if LLM_PROVIDER == "glm" and LLM_FALLBACK_API_KEY:
+            st.caption(f"故障回退：DeepSeek · {LLM_FALLBACK_MODEL}")
+        elif LLM_PROVIDER == "glm" and not LLM_API_KEY:
+            st.info("GLM 不可用，当前仅使用 DeepSeek 回退模型。")
+
+    if st.session_state.get("messages") and st.button("清空对话", width="stretch"):
+        st.session_state.messages = []
+        st.session_state.pop("pending_clarification", None)
+        st.rerun()
+
+    st.divider()
+    st.subheader("数据表")
+    try:
+        tables = list_tables()
+    except Exception as exc:  # noqa: BLE001
+        st.error(f"读取表结构失败：{exc}")
+        tables = []
+    st.caption(f"当前可见 {len(tables)} 张表")
+    if tables:
+        selected_table = st.selectbox("浏览字段与结构", tables, label_visibility="collapsed")
+        with st.expander("查看表结构", expanded=False):
+            st.code(get_table_schema(selected_table), language="sql")
+    else:
+        st.info("尚未发现可查询的数据表。")
+
+    with st.expander("连接详情", expanded=False):
+        st.caption(f"数据库：{database_detail}")
+        endpoint = (saved_settings.base_url if saved_settings else "待配置") if mode == "使用我的 API" else LLM_BASE_URL
+        st.caption(f"模型接口：{endpoint}")
+        st.caption("SQL 执行前会进行只读安全检查。")
+
+
+active_settings = saved_settings if mode == "使用我的 API" else None
+llm_available = bool(active_settings) if mode == "使用我的 API" else LLM_AVAILABLE
+model_label = (f"{active_settings.provider.upper()} · {active_settings.model}"
+               if active_settings else f"{LLM_PROVIDER.upper()} · {LLM_MODEL}"
+               if mode == "使用平台配置" else "等待配置模型 API")
+render_header(database_label, model_label)
+
+suggested_prompt = None
+if not st.session_state.messages:
+    st.subheader("从一个问题开始")
+    st.caption("明确指标、时间范围和分组维度，通常能得到更可靠的结论。")
+    if DB_BACKEND == "sqlite":
+        examples = [
+            "2024 年总销售额是多少？",
+            "各渠道销售额有什么差异？",
+            "2024 年每月销售额趋势怎么样？",
+        ]
+        example_columns = st.columns(3)
+        for index, (column, example) in enumerate(zip(example_columns, examples)):
+            with column:
+                if st.button(example, key=f"example_{index}", width="stretch"):
+                    suggested_prompt = example
+    else:
+        st.info("已连接真实数据库。请根据左侧数据表，提出与你的业务字段对应的问题。")
+
+for message_index, message in enumerate(st.session_state.messages):
+    with st.chat_message(message["role"]):
+        if message.get("result") is not None:
+            render_result(message["result"], message.get("steps") or [],
+                          key_prefix=f"history_{message_index}")
+        else:
+            st.markdown(message.get("content") or "")
+
+pending = st.session_state.get("pending_clarification") or {}
+clarification = pending.get("clarification") or {}
+options = {option["id"]: option for option in clarification.get("options") or []}
+selected_metric = None
+pending_panel = None
+if options:
+    pending_panel = st.empty()
+    with pending_panel.container(border=True):
+        selection = st.radio(
+            "选择指标口径", list(options), index=None,
+            format_func=lambda key: f"{options[key]['name']} ({key}) · {options[key]['description']}",
+            key=f"metric_choice_{len(st.session_state.messages)}",
+        )
+        if st.button("确认并继续分析", disabled=selection is None, type="primary"):
+            selected_metric = selection
+
+typed_prompt = st.chat_input("输入新问题，或接着问：只看线上渠道、改成环比…")
+prompt = typed_prompt or suggested_prompt
+conversation: ConversationInput = {"previous": last_successful_analysis(st.session_state.messages)}
+user_message = prompt
+resuming_clarification = bool(selected_metric and not prompt)
+if resuming_clarification:
+    prompt = pending["question"]
+    user_message = f"按「{options[selected_metric]['name']}（{selected_metric}）」口径继续。"
+    conversation = {
+        "resume": True,
+        "previous": pending.get("inherited_from"),
+        "user_question": pending.get("user_question") or prompt,
+        "metric_choices": {**(pending.get("metric_choices") or {}), clarification["alias"]: selected_metric},
+    }
+
+if prompt:
+    if not llm_available:
+        st.error("请先在左侧配置并应用你的模型 API Key。"
+                 if mode == "使用我的 API" else f"未检测到 API Key：{LLM_KEY_HINT}。")
+    else:
+        if not resuming_clarification:
+            st.session_state.pop("pending_clarification", None)
+        st.session_state.messages.append({"role": "user", "content": user_message})
         with st.chat_message("user"):
-            st.markdown(prompt)
+            st.markdown(user_message)
 
         with st.chat_message("assistant"):
-            result = None
-            steps = []
-            with st.status("🧭 Agent 正在规划分析…", expanded=True) as progress:
-                def show_progress(node: str, state: Dict[str, Any]) -> None:
+            result: dict[str, Any] | None = None
+            steps: list[str] = []
+            with st.status("正在理解问题并规划分析…", expanded=True) as progress:
+                def show_progress(node: str, state: dict[str, Any]) -> None:
                     message = summarize_progress(node, state)
                     if message:
                         progress.write(message)
@@ -262,20 +229,30 @@ if prompt := st.chat_input("输入你的问题，例如：2024 年每月销售�
                         progress.update(label=title, state="running")
 
                 try:
-                    result, steps = run_agent(prompt, on_progress=show_progress)
+                    result, steps = run_agent(prompt, on_progress=show_progress,
+                                              llm_settings=active_settings, conversation=conversation)
                 except Exception as exc:  # noqa: BLE001
-                    progress.update(label="⚠️ Agent 分析中断", state="error", expanded=True)
-                    st.error(f"运行出错：{exc}")
-                    st.session_state.messages.append({"role": "assistant", "content": f"运行出错：{exc}"})
+                    progress.update(label="分析中断", state="error", expanded=False)
+                    secrets = (LLM_API_KEY, LLM_FALLBACK_API_KEY)
+                    if active_settings is not None:
+                        secrets = (active_settings.api_key, active_settings.fallback_api_key)
+                    error_text = format_run_error(exc, secrets)
+                    st.error(error_text)
+                    st.session_state.messages.append({"role": "assistant", "content": error_text})
                 else:
                     failed = "finalize_error" in steps or "answer_python_unavailable" in steps
-                    progress.update(
-                        label="⚠️ Agent 未能完成分析" if failed else "✅ Agent 分析完成",
-                        state="error" if failed else "complete",
-                        expanded=True,
-                    )
+                    waiting = result.get("clarification")
+                    label = "分析未完成" if failed else "分析完成"
+                    if waiting:
+                        label = "等待确认口径" if waiting.get("options") else "等待补充问题"
+                    progress.update(label=label, state="error" if failed else "complete", expanded=False)
             if result is not None:
-                render_result(result, steps)
-                st.session_state.messages.append(
-                    {"role": "assistant", "content": result.get("answer", "")}
-                )
+                render_result(result, steps, key_prefix=f"current_{len(st.session_state.messages)}")
+                st.session_state.messages.append({"role": "assistant", "result": result,
+                                                  "steps": steps})
+                if (result.get("clarification") or {}).get("options"):
+                    st.session_state.pending_clarification = result
+                    st.rerun()
+                st.session_state.pop("pending_clarification", None)
+                if pending_panel is not None:
+                    pending_panel.empty()

@@ -50,7 +50,7 @@ SQL 审查分三层：
 
 1. **安全校验**（确定性）：只允许单条 `SELECT`，禁止写操作
 2. **编译校验**（确定性）：用 `EXPLAIN` 验证语法 / 表名 / 列名，不真正执行
-3. **语义审查**（LLM · SQL Reviewer）：检查 COUNT vs COUNT(DISTINCT)、JOIN 数据膨胀、聚合粒度、时间窗口、NULL 处理、分母定义、GROUP BY 遗漏等 9 类问题
+3. **语义审查**（LLM · SQL Reviewer）：生成器与 Reviewer 共用业务检查清单，覆盖指标口径、JOIN、聚合粒度、时间窗口、比率及均值、缺失值及排名、统计样本契约。生成时按清单自查，Reviewer 结合候选 SQL 独立核对。可在页面的「决策与质检 → SQL 审查与修复记录」查看驳回原因、原 SQL 和后续生成的版本。
 
 复杂路径执行后还有一道两层 **Result Validator**：先用确定性规则检查空结果、异常行数、比率/留存率范围、负金额、总量与分组加总、重复记录，再由 LLM 结合问题复核结果粒度、时间窗口与业务量级。发现异常时会把结构化报告反馈给 SQL 生成节点自动修复，并保留每次异常 SQL 的回溯历史。
 
@@ -73,16 +73,27 @@ SQL 审查分三层：
 - ✅ 失败自动携带反馈重试（默认最多 3 次，可在 `.env` 调 `MAX_RETRIES`；结果行数阈值可用 RESULT_MAX_ROWS 配置；自动深挖上限可用 MAX_ANALYSIS_DEPTH 配置）
 - ✅ 自动选择图表类型（柱状 / 折线 / 饼图 / 散点），带启发式兜底
 - ✅ 内置 SQLite 电商示例数据，开箱即用
+- ✅ 可配置只读 MySQL 8+ 连接，自动读取真实表、字段和外键；原 SQLite 演示模式不变
 - ✅ Streamlit 交互界面 + 命令行两种用法
-- ✅ Streamlit 实时进度面板：展示任务分级、SQL 审查、结果质检、下钻/收束决策和失败回溯；最终仍保留完整审计轨迹
+- ✅ Streamlit 分析工作台：结论与图表优先展示，数据、证据链和决策质检分层查看；实时进度展示任务分级、审查、下钻与失败回溯，同一会话内组件重跑会保留完整结果
+- ✅ 页面可选择“我的 API”：每个 Streamlit 会话单独配置 GLM/DeepSeek Key、模型及可选 DeepSeek 回退；不修改服务器 `.env`，也不将 Key 放入 Agent 状态、进度或结果历史
+- ✅ 同一对话内可以接着问“只看线上渠道”或“改成环比”。页面标明承接的结果与本轮实际问题。配置的同义词指向多个可查询业务指标时，会先提示选择计算口径，再继续分析。清空对话会同时清空分析上下文。
+
+## 页面配置自己的模型 API
+
+在侧边栏选择“使用我的 API”，选择 GLM 或 DeepSeek，填写 Key 与模型名称，点击“应用到当前会话”。GLM 可额外填写自己的 DeepSeek 回退 Key。密码输入框提交后清空；已应用的 Key 仅保存在当前 Streamlit 会话的服务端内存。普通组件交互重跑会保留配置；**浏览器整页刷新、关闭标签页或服务器重启后需重新填写**。不同会话的模型配置通过每次分析单独绑定，不会更改全局环境变量，也不会自动使用平台的回退 Key。当前页面仅支持这两个预设供应商端点，不允许用户填写任意服务地址。
+
+如果服务器 `.env` 配有模型 Key，页面默认还提供“使用平台配置”；设置 `UI_ALLOW_SERVER_LLM=0` 可隐藏这个选项，要求每位用户使用自己的 Key。命令行仍使用 `.env`。分析会把必要的表结构和查询结果样本发送给所选模型服务。这只是 **BYOK 会话隔离**，不是完整的多租户产品：公开部署还需 HTTPS、用户登录与权限控制、限流/费用控制，以及数据库按用户隔离；目前数据库连接仍由服务器统一配置。不要在日志、截图或聊天中公开 Key。
 
 ## Schema Linking
 
-数据库首次接入时，系统从 SQLite 元数据确定性读取表、字段、类型、主键和外键，并对文本字段做有上限的低基数值采样。Catalog 会写入数据库旁的 `*.schema_catalog.json`；数据库结构或数据文件发生变化后自动重建，也可手动执行：
+SQLite 模式下，系统从数据库元数据确定性读取表、字段、类型、主键和外键，并对文本字段做有上限的低基数值采样。Catalog 会写入数据库旁的 `*.schema_catalog.json`；数据库结构或数据文件发生变化后自动重建，也可手动执行：
 
 ~~~bash
 python -m src.schema_linking --db data/ecommerce.db --rebuild
 ~~~
+
+MySQL 模式下，系统从 `information_schema` 实时读取表、列及外键，不采样业务行，也不在磁盘缓存 Catalog。由于未读取字段值，按值匹配的 Schema Linking 能力会比 SQLite 演示库弱；建议为真实指标配置业务语义层。可用 `python -m src.schema_linking` 检查发现的表与外键。
 
 在线查询阶段会把自然语言链接为结构化结果：
 
@@ -96,7 +107,7 @@ python -m src.schema_linking --db data/ecommerce.db --rebuild
 
 ## Semantic Layer 与跨业务库迁移
 
-`src/schema_linking.py` 的 Catalog 只发现数据库结构、低基数值及外键；`src/semantic/` 加载并解析指标、维度、业务规则、表/字段别名。Linking 将两者合并，SQL Generator 和风险触发的 SQL Reviewer 都会收到同一份匹配口径（公式、默认过滤、粒度、规则），不把配置中不存在的字段当成真实 schema。派生指标支持引用其他指标，如 `aov = gmv / paid_order_count`。
+`src/schema_linking.py` 的 Catalog 发现数据库结构及外键；仅 SQLite 模式额外采样安全的低基数值，MySQL 模式不采样业务数据。`src/semantic/` 加载并解析指标、维度、业务规则、表/字段别名。Linking 将两者合并，SQL Generator 和风险触发的 SQL Reviewer 都会收到同一份匹配口径（公式、默认过滤、粒度、规则），不把配置中不存在的字段当成真实 schema。派生指标支持引用其他指标，如 `aov = gmv / paid_order_count`。
 
 默认配置是 `semantic_configs/ecommerce.yaml`。迁移到新库时：
 
@@ -104,7 +115,7 @@ python -m src.schema_linking --db data/ecommerce.db --rebuild
 2. 复制 `semantic_configs/game_example.yaml` 作为模板，填写该库真实的表/字段别名、指标公式、维度和业务规则；将 `SEMANTIC_CONFIG_PATH` 指向新 YAML（相对项目根目录或绝对路径）。
 3. 用 `load_semantic_config(path, catalog=build_schema_catalog(db_path), strict_schema=True)` 检查引用。缺失字段或表会抛出明确错误；非严格模式给出 warning 并在匹配时跳过不可用指标。
 
-设 `SEMANTIC_CONFIG_PATH=none` 可禁用语义配置：系统仍发现真实 schema、采样值并生成 SQL，但不提供受治理的业务指标。配置文件不存在会明确报错，不会静默使用错误业务口径。示例游戏配置只是迁移范例，需和实际游戏库的表/字段对应。Python 统计工具使用通用观测列契约；跨域迁移时应在语义配置中添加用户自然语言与真实字段/指标的别名，不能把缺失数据当成已存在。仅用于部分数据库的字段别名可标记 `optional: true`，字段不存在时不会被绑定，也不会造成全局 schema 警告。
+设 `SEMANTIC_CONFIG_PATH=none` 可禁用语义配置：系统仍发现真实 schema 并生成 SQL，但不提供受治理的业务指标。配置文件不存在会明确报错，不会静默使用错误业务口径。示例游戏配置只是迁移范例，需和实际游戏库的表/字段对应。Python 统计工具使用通用观测列契约；跨域迁移时应在语义配置中添加用户自然语言与真实字段/指标的别名，不能把缺失数据当成已存在。仅用于部分数据库的字段别名可标记 `optional: true`，字段不存在时不会被绑定，也不会造成全局 schema 警告。
 
 ## Evaluation
 
@@ -154,6 +165,8 @@ python evals/compare.py \
 ~~~
 
 报告包含总体和分类准确率、95% Wilson 置信区间、p50/p95 延迟，以及相对 Baseline 的逐题改进、退化数和 exact McNemar 检验。每次运行还会保存模型、温度、重试配置、benchmark SHA-256、Git commit 和工作区状态等 manifest。仓库不预填虚构分数，所有结果均由实际模型运行生成。
+
+用 `python evals/run_eval.py --mode sql-loop` 可单独评估 SQL 生成、风险路由、审查和修复。同一题会记录首条 SQL 正确性、最终 SQL 正确性、修复次数和 SQL 阶段延迟。`evals/fixtures/sql_checklist.sql` 提供一套可加载到空电商示例库的边界数据，对应题库为 `evals/fixtures/sql_checklist.jsonl`。校验题库时，评测也会确认每条反例 SQL 能运行且得出与参考 SQL 不同的结果。
 
 ## 快速开始
 
@@ -226,14 +239,28 @@ data_analyst_agent/
     ├── result_validator.py  # 查询结果确定性合理性检查
     ├── schema_linking.py    # 纯 Catalog、字段/值链接和外键路径补全
     ├── semantic/        # 配置模型、加载校验与语义匹配
-    ├── db.py           # SQLite + 示例数据 + schema 内省
+    ├── db.py           # SQLite 演示库与 MySQL 连接分发
+    ├── mysql_backend.py # MySQL 只读连接与元数据适配
     ├── graph.py        # LangGraph 工作流
     └── viz.py          # 图表生成
 ```
 
 ## 换用你自己的数据
 
-1. 准备一个已存在的 SQLite 业务数据库；应用不会在自定义库中创建电商示例表。
-2. 修改 `.env` 里的 `DB_PATH` 指向你的数据库。
-3. 执行 `python -m src.schema_linking --db 你的数据库路径 --rebuild` 构建 Catalog。
-4. 复制并编辑 `semantic_configs/ecommerce.yaml` 或 `game_example.yaml`，设置 `SEMANTIC_CONFIG_PATH`；若无业务口径，设为 `none` 进入纯 Schema 模式。未知表仍可通过元数据、字段名、字段值和外键参与 Linking。
+SQLite：准备一个已存在的业务数据库，设置 `.env` 中的 `DB_PATH`，再运行 `python -m src.schema_linking --db 你的数据库路径 --rebuild`。应用不会在自定义 SQLite 库中创建电商示例表。
+
+MySQL 8+：先在数据库侧创建**专用只读账号**，仅授予目标库所需表的 `SELECT` 权限；不要使用管理员账号。安装 `requirements.txt` 后，在本机 `.env` 设置：
+
+~~~dotenv
+DB_BACKEND=mysql
+MYSQL_HOST=127.0.0.1
+MYSQL_PORT=3306
+MYSQL_USER=analyst_ro
+MYSQL_PASSWORD=在本机填写密码
+MYSQL_DATABASE=你的业务库名
+SEMANTIC_CONFIG_PATH=none
+~~~
+
+然后运行 `python -m src.schema_linking` 检查元数据连接，启动 `streamlit run app.py` 使用交互界面。MySQL 模式不会执行建表或导入演示数据；连接启动只开启只读事务，SQL 仍需通过单条 `SELECT` 安全检查和 `EXPLAIN`。远程主机默认要求 `MYSQL_SSL_CA` 指向可信 CA 文件以验证服务器证书；只有明确处于可信私网且无法使用 TLS 时，才可自行设 `MYSQL_ALLOW_INSECURE_REMOTE=1`。也可通过本机 SSH 隧道连接 `127.0.0.1`。不要把 `.env`、密码或完整连接串提交到仓库或贴到聊天里。
+
+业务指标建议复制并编辑 `semantic_configs/ecommerce.yaml` 或 `game_example.yaml`，只保留真实库存在的字段/指标，再修改 `SEMANTIC_CONFIG_PATH`。没有业务口径时设为 `none` 进入纯 Schema 模式，系统不会假定示例电商库的指标定义。现有 benchmark 只针对 SQLite 演示库，不能直接用来衡量你的 MySQL 业务库。

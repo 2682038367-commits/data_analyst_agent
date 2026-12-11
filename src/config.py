@@ -66,16 +66,33 @@ EVAL_JUDGE_MODEL = os.getenv(
 # 如果将来需要走代理（例如访问 OpenAI），在这里显式指定 http 代理：
 #   LLM_PROXY=http://127.0.0.1:7890
 LLM_PROXY = os.getenv("LLM_PROXY", "")
+UI_ALLOW_SERVER_LLM = os.getenv("UI_ALLOW_SERVER_LLM", "1") == "1"
 
 # ---- Database ----
+DB_BACKEND = os.getenv("DB_BACKEND", "sqlite").strip().lower()
+if DB_BACKEND not in {"sqlite", "mysql"}:
+    raise ValueError("DB_BACKEND 只支持 sqlite 或 mysql")
 DB_PATH = Path(os.getenv("DB_PATH", BASE_DIR / "data" / "ecommerce.db"))
+MYSQL_HOST = os.getenv("MYSQL_HOST", "127.0.0.1")
+MYSQL_PORT = int(os.getenv("MYSQL_PORT", "3306"))
+MYSQL_USER = os.getenv("MYSQL_USER", "")
+MYSQL_PASSWORD = os.getenv("MYSQL_PASSWORD", "")
+MYSQL_DATABASE = os.getenv("MYSQL_DATABASE", "")
+MYSQL_SSL_CA = os.getenv("MYSQL_SSL_CA", "")
+MYSQL_ALLOW_INSECURE_REMOTE = os.getenv("MYSQL_ALLOW_INSECURE_REMOTE", "0") == "1"
+MYSQL_CONNECT_TIMEOUT = max(1, int(os.getenv("MYSQL_CONNECT_TIMEOUT", "10")))
+MYSQL_READ_TIMEOUT = max(1, int(os.getenv("MYSQL_READ_TIMEOUT", "30")))
 # 设为 none/off/空字符串可运行纯 Schema Linking；相对路径以项目根目录为基准。
-_semantic_setting = os.getenv("SEMANTIC_CONFIG_PATH", "semantic_configs/ecommerce.yaml").strip()
+_semantic_setting = os.getenv(
+    "SEMANTIC_CONFIG_PATH",
+    "none" if DB_BACKEND == "mysql" else "semantic_configs/ecommerce.yaml",
+).strip()
 SEMANTIC_CONFIG_PATH = (
     None if _semantic_setting.lower() in {"", "none", "off"}
     else (BASE_DIR / _semantic_setting).resolve()
 )
-DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+if DB_BACKEND == "sqlite":
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 
 # ---- Agent ----
 MAX_RETRIES = int(os.getenv("MAX_RETRIES", "3"))

@@ -1,4 +1,4 @@
-"""Deterministic-first schema catalog and schema linking for SQLite.
+"""Deterministic-first schema catalog and schema linking for SQLite/MySQL.
 
 The catalog is built from database metadata and bounded column profiling.  At
 query time, user mentions are linked to tables, columns, low-cardinality
@@ -23,6 +23,7 @@ from .semantic.loader import load_semantic_config
 from .semantic.models import SemanticLayer
 from .semantic.resolver import render_semantic_context, resolve_semantic
 from .db import get_connection
+from .mysql_backend import list_mysql_tables, mysql_table_columns, quote_identifier
 
 
 CATALOG_VERSION = 3
@@ -37,6 +38,8 @@ SENSITIVE_COLUMN_RE = re.compile(
 
 
 def _quote_identifier(value: str) -> str:
+    if config.DB_BACKEND == "mysql":
+        return quote_identifier(value)
     return '"' + value.replace('"', '""') + '"'
 
 
@@ -57,7 +60,7 @@ def _column_kind(declared_type: str) -> str:
         return "number"
     if any(token in upper for token in ("DATE", "TIME")):
         return "time"
-    if any(token in upper for token in ("CHAR", "CLOB", "TEXT", "VARCHAR")):
+    if any(token in upper for token in ("CHAR", "CLOB", "TEXT", "VARCHAR", "ENUM", "SET")):
         return "text"
     return "other"
 
@@ -98,7 +101,9 @@ def build_schema_catalog(
     *,
     max_enum_values: int = MAX_ENUM_VALUES,
 ) -> Dict[str, Any]:
-    """Build a catalog from SQLite metadata and bounded value profiling."""
+    """Build a catalog from the configured database's real metadata."""
+    if config.DB_BACKEND == "mysql":
+        return _build_mysql_schema_catalog()
     connection = get_connection(db_path)
     try:
         table_rows = connection.execute(
@@ -167,6 +172,61 @@ def build_schema_catalog(
         connection.close()
 
 
+def _build_mysql_schema_catalog() -> Dict[str, Any]:
+    """Discover MySQL tables, columns and FK paths without profiling business rows."""
+    connection = get_connection()
+    try:
+        tables: List[Dict[str, Any]] = []
+        for table in list_mysql_tables(connection):
+            columns = []
+            ddl_columns = []
+            for row in mysql_table_columns(connection, table):
+                name = str(row["COLUMN_NAME"])
+                declared_type = str(row["COLUMN_TYPE"] or "")
+                primary_key = row["COLUMN_KEY"] == "PRI"
+                columns.append({
+                    "name": name, "qualified_name": f"{table}.{name}",
+                    "type": declared_type, "kind": _column_kind(declared_type),
+                    "not_null": row["IS_NULLABLE"] == "NO",
+                    "default": row["COLUMN_DEFAULT"], "primary_key": primary_key,
+                    "description": "", "synonyms": [], "sample_values": [],
+                })
+                ddl_columns.append(f"{quote_identifier(name)} {declared_type}"
+                                   + (" NOT NULL" if row["IS_NULLABLE"] == "NO" else ""))
+            tables.append({
+                "name": table, "description": "", "synonyms": [],
+                "ddl": f"CREATE TABLE {quote_identifier(table)} (\n  "
+                       + ",\n  ".join(ddl_columns) + "\n);",
+                "columns": columns,
+            })
+        fk_rows = connection.execute(
+            "SELECT TABLE_NAME, COLUMN_NAME, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME "
+            "FROM information_schema.KEY_COLUMN_USAGE "
+            "WHERE TABLE_SCHEMA = DATABASE() AND REFERENCED_TABLE_SCHEMA = DATABASE() "
+            "AND REFERENCED_TABLE_NAME IS NOT NULL "
+            "ORDER BY TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION"
+        ).fetchall()
+        foreign_keys = [{
+            "from_table": str(row["TABLE_NAME"]),
+            "from_column": str(row["COLUMN_NAME"]),
+            "to_table": str(row["REFERENCED_TABLE_NAME"]),
+            "to_column": str(row["REFERENCED_COLUMN_NAME"]),
+        } for row in fk_rows]
+        schema_material = json.dumps({"tables": tables, "foreign_keys": foreign_keys},
+                                     ensure_ascii=False, sort_keys=True, default=str)
+        return {
+            "version": CATALOG_VERSION,
+            "database": f"mysql://{config.MYSQL_HOST}:{config.MYSQL_PORT}/{config.MYSQL_DATABASE}",
+            "schema_hash": hashlib.sha256(schema_material.encode("utf-8")).hexdigest(),
+            "database_mtime_ns": None,
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "tables": tables,
+            "foreign_keys": foreign_keys,
+        }
+    finally:
+        connection.close()
+
+
 def _catalog_path_for(db_path: Path | str) -> Path:
     path = Path(db_path)
     return path.with_name(path.name + ".schema_catalog.json")
@@ -200,6 +260,10 @@ def load_or_build_schema_catalog(
     The database mtime also participates in invalidation so newly observed
     low-cardinality values become linkable without requiring a schema change.
     """
+    if config.DB_BACKEND == "mysql":
+        # A live database has no meaningful filesystem mtime; rediscover metadata
+        # instead of persisting a potentially stale catalog beside demo data.
+        return build_schema_catalog(db_path)
     database_path = Path(db_path).resolve()
     target = Path(catalog_path) if catalog_path is not None else _catalog_path_for(database_path)
     schema_hash, database_mtime_ns = _current_database_signature(database_path)
@@ -327,10 +391,11 @@ def resolve_question_semantics(
     question: str, db_path: Path | str = DB_PATH, *,
     catalog: Mapping[str, Any] | None = None,
     semantic_layer: SemanticLayer | None | object = _AUTO_SEMANTIC,
+    metric_choices: Mapping[str, str] | None = None,
 ) -> Dict[str, Any]:
     materialized = catalog if catalog is not None else load_or_build_schema_catalog(db_path)
     layer = active_semantic_layer() if semantic_layer is _AUTO_SEMANTIC else semantic_layer
-    return resolve_semantic(question, materialized, layer)
+    return resolve_semantic(question, materialized, layer, metric_choices=metric_choices)
 
 
 def link_schema(
@@ -340,13 +405,15 @@ def link_schema(
     max_columns: int = 24,
     expand_neighbors: bool = False,
     semantic_layer: SemanticLayer | None | object = _AUTO_SEMANTIC,
+    metric_choices: Mapping[str, str] | None = None,
 ) -> Dict[str, Any]:
     """Link a question to schema elements and the join paths between them."""
     normalized_question = _normalize(question)
     column_candidates: List[Dict[str, Any]] = []
     table_scores: Dict[str, float] = {}
     value_links: List[Dict[str, Any]] = []
-    semantic = resolve_question_semantics(question, catalog=catalog, semantic_layer=semantic_layer)
+    semantic = resolve_question_semantics(question, catalog=catalog, semantic_layer=semantic_layer,
+                                          metric_choices=metric_choices)
 
     for table in catalog.get("tables") or []:
         table_name = str(table["name"])
@@ -517,28 +584,33 @@ def link_question_to_schema(
     catalog: Mapping[str, Any] | None = None,
     expand_neighbors: bool = False,
     semantic_layer: SemanticLayer | None | object = _AUTO_SEMANTIC,
+    metric_choices: Mapping[str, str] | None = None,
 ) -> tuple[Dict[str, Any], Dict[str, Any], str]:
     """Convenience entry point returning catalog, structured links, and prompt text."""
     materialized_catalog = (
         dict(catalog) if catalog is not None else load_or_build_schema_catalog(db_path)
     )
     links = link_schema(
-        question, materialized_catalog, expand_neighbors=expand_neighbors, semantic_layer=semantic_layer
+        question, materialized_catalog, expand_neighbors=expand_neighbors,
+        semantic_layer=semantic_layer, metric_choices=metric_choices,
     )
     return materialized_catalog, links, render_linked_schema(materialized_catalog, links)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="构建并查看 SQLite Schema Catalog")
+    parser = argparse.ArgumentParser(description="构建并查看数据库 Schema Catalog")
     parser.add_argument("--db", default=str(DB_PATH), help="SQLite 数据库路径")
     parser.add_argument("--output", help="Catalog JSON 输出路径")
     parser.add_argument("--rebuild", action="store_true", help="忽略缓存并强制重建")
     args = parser.parse_args()
+    if config.DB_BACKEND == "mysql" and args.output:
+        parser.error("MySQL Catalog 仅实时读取，不写入 --output 文件")
     catalog = load_or_build_schema_catalog(
         args.db, catalog_path=args.output, force_rebuild=args.rebuild
     )
     print(json.dumps({
-        "catalog": str(args.output or _catalog_path_for(args.db)),
+        "catalog": ("live MySQL metadata" if config.DB_BACKEND == "mysql"
+                    else str(args.output or _catalog_path_for(args.db))),
         "tables": [table["name"] for table in catalog["tables"]],
         "foreign_key_count": len(catalog["foreign_keys"]),
         "schema_hash": catalog["schema_hash"],

@@ -1,4 +1,4 @@
-"""SQLite 数据库：连接、建表、灌入示例数据、schema 内省。
+"""数据库连接与元数据：SQLite 演示库或只读 MySQL 业务库。
 
 示例数据是一份电商业务数据集（客户 / 商品 / 订单 / 订单明细），
 足够支撑「趋势 / 占比 / 排名 / 对比」等典型分析问题。
@@ -12,12 +12,16 @@ from pathlib import Path
 from typing import List, Optional
 
 from .config import BASE_DIR, DB_PATH
+from . import config
+from .mysql_backend import get_mysql_connection, list_mysql_tables, mysql_table_columns, quote_identifier
 
 # ---------------------------------------------------------------------------
 # 连接
 # ---------------------------------------------------------------------------
 
-def get_connection(db_path: Path | str = DB_PATH) -> sqlite3.Connection:
+def get_connection(db_path: Path | str = DB_PATH):
+    if config.DB_BACKEND == "mysql":
+        return get_mysql_connection()
     conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
     return conn
@@ -89,6 +93,10 @@ CITIES = ["北京", "上海", "广州", "深圳", "杭州", "成都", "武汉", 
 
 def init_db(db_path: Path | str = DB_PATH) -> None:
     """只初始化仓库自带演示库；绝不修改用户接入的业务数据库。"""
+    if config.DB_BACKEND == "mysql":
+        connection = get_connection()
+        connection.close()
+        return
     target = Path(db_path).resolve()
     demo = (BASE_DIR / "data" / "ecommerce.db").resolve()
     if target != demo:
@@ -168,6 +176,8 @@ def _seed(conn: sqlite3.Connection) -> None:
 def list_tables(db_path: Path | str = DB_PATH) -> List[str]:
     conn = get_connection(db_path)
     try:
+        if config.DB_BACKEND == "mysql":
+            return list_mysql_tables(conn)
         rows = conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table' "
             "AND name NOT LIKE 'sqlite_%' ORDER BY name"
@@ -183,6 +193,19 @@ def get_table_schema(table: str, conn: Optional[sqlite3.Connection] = None) -> s
     if own:
         conn = get_connection()
     try:
+        if config.DB_BACKEND == "mysql":
+            columns = mysql_table_columns(conn, table)
+            if not columns:
+                return f"## 表: {table}\n\n当前数据库中不存在或无权访问"
+            column_lines = [
+                f"{quote_identifier(str(row['COLUMN_NAME']))} {row['COLUMN_TYPE']}"
+                + (" NOT NULL" if row["IS_NULLABLE"] == "NO" else "")
+                + (" PRIMARY KEY" if row["COLUMN_KEY"] == "PRI" else "")
+                for row in columns
+            ]
+            return "\n".join([f"## 表: {table}", "", "### 结构（只显示元数据）",
+                              "```sql", f"CREATE TABLE {quote_identifier(table)} (",
+                              "  " + ",\n  ".join(column_lines), ");", "```"])
         row = conn.execute(
             "SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (table,)
         ).fetchone()

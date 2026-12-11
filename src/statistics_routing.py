@@ -14,10 +14,11 @@ def _norm(value: str) -> str:
 def bind_statistical_request(
     question: str, catalog: Mapping[str, Any], requested_task: str,
     requested_variables: Mapping[str, Any] | None = None,
+    *, metric_choices: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Select a test from actual variable types, not the model's tool name."""
     variables = dict(requested_variables or {})
-    semantic = resolve_question_semantics(question, catalog=catalog)
+    semantic = resolve_question_semantics(question, catalog=catalog, metric_choices=metric_choices)
     metrics = semantic["matched_metrics"]
     dimensions = semantic["matched_dimensions"]
     fields = [column for table in catalog.get("tables", []) for column in table["columns"]]

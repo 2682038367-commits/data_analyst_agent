@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from typing import Any, Mapping
 
 from .loader import REFERENCES, validate_semantic_config
@@ -16,6 +17,13 @@ def _mention(question: str, aliases: tuple[str, ...]) -> str:
     normalized = _normalize(question)
     matches = [alias for alias in aliases if len(_normalize(alias)) >= 2 and _normalize(alias) in normalized]
     return max(matches, key=len, default="")
+
+
+def shared_metric_aliases(question: str, layer: SemanticLayer) -> set[str]:
+    """Find possible collisions before loading schema metadata to verify them."""
+    mentions = Counter(_normalize(_mention(question, metric.aliases))
+                       for metric in layer.metrics.values())
+    return {alias for alias, count in mentions.items() if alias and count > 1}
 
 
 def _literal(value: Any) -> str:
@@ -65,7 +73,8 @@ def _metric_rule_ids(layer: SemanticLayer, metric_id: str) -> list[str]:
 
 
 def resolve_semantic(question: str, schema_catalog: Mapping[str, Any],
-                     semantic_layer: SemanticLayer | None) -> dict[str, Any]:
+                     semantic_layer: SemanticLayer | None, *,
+                     metric_choices: Mapping[str, str] | None = None) -> dict[str, Any]:
     """Return only references that exist in the discovered database schema."""
     result: dict[str, Any] = {
         "matched_metrics": [], "matched_dimensions": [], "matched_business_rules": [],
@@ -105,6 +114,9 @@ def resolve_semantic(question: str, schema_catalog: Mapping[str, Any],
     for metric in layer.metrics.values():
         mention = _mention(question, metric.aliases)
         if not mention:
+            continue
+        selected = (metric_choices or {}).get(_normalize(mention))
+        if selected is not None and selected != metric.id:
             continue
         try:
             expression, required, filters = _metric_details(layer, metric.id)
@@ -149,6 +161,28 @@ def resolve_semantic(question: str, schema_catalog: Mapping[str, Any],
     ), 2)
     result["warnings"] = sorted(set(result["warnings"]))
     return result
+
+
+def resolve_metric_clarification(links: Mapping[str, Any], shared_aliases: set[str],
+                                 choices: Mapping[str, str]) -> dict[str, Any] | None:
+    """Offer distinct business definitions only when their underlying fields exist."""
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for metric in links.get("matched_metrics") or []:
+        alias = _normalize(metric["mention"])
+        if alias in shared_aliases:
+            grouped.setdefault(alias, []).append(metric)
+    for alias, metrics in grouped.items():
+        definitions = {(m["formula"], m["grain"], tuple(sorted(m["default_filters"]))) for m in metrics}
+        if len(definitions) < 2 or choices.get(alias) in {m["id"] for m in metrics}:
+            continue
+        term = metrics[0]["mention"]
+        return {
+            "alias": alias,
+            "question": f"你说的「{term}」想按哪个指标口径计算？",
+            "options": [{"id": m["id"], "name": m["name"], "description": m["description"]}
+                        for m in metrics],
+        }
+    return None
 
 
 def render_semantic_context(links: Mapping[str, Any]) -> str:

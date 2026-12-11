@@ -6,6 +6,9 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Literal, Optional, TypedDict
 
+from .analysis_spec import AnalysisSpec
+from .conversation import AnalysisReference, ConversationInput
+
 
 NextAction = Literal[
     "plan_workflow",
@@ -14,13 +17,18 @@ NextAction = Literal[
     "execute_sql", "check_results", "check_results_strict", "repair_sql",
     "observe_result", "plan_analysis", "prepare_followup", "attribute", "abandon_followup",
     "python_analysis", "answer_simple", "analyze", "decide_chart",
-    "answer_python_unavailable", "finalize", "finalize_error", "end",
+    "answer_python_unavailable", "ask_clarification", "finalize", "finalize_error", "end",
 ]
 
 
 class AgentState(TypedDict, total=False):
     # 输入
     question: str
+    user_question: str
+    conversation: ConversationInput
+    inherited_from: AnalysisReference | None
+    metric_choices: Dict[str, str]
+    clarification: Optional[Dict[str, Any]]
 
     # 意图识别
     intent: str  # "database" | "other"
@@ -50,6 +58,7 @@ class AgentState(TypedDict, total=False):
     # 查询前分析计划及各步骤执行状态
     initial_plan: Optional[Dict[str, Any]]
     plan_steps: List[Dict[str, Any]]
+    analysis_spec: AnalysisSpec | None
 
     # SQL 生成 / 审查 / 执行
     sql_query: str
@@ -61,6 +70,7 @@ class AgentState(TypedDict, total=False):
     review_issues: Optional[List[str]]
     query_result: Optional[List[Dict[str, Any]]]
     columns: Optional[List[str]]
+    monthly_yoy_source_rows: Optional[int]
     # 当前结果的结构化合理性检查报告，以及每次回溯的审计历史
     result_validation: Optional[Dict[str, Any]]
     validation_history: List[Dict[str, Any]]
@@ -110,6 +120,7 @@ def default_state(question: str = "") -> AgentState:
         schema_link_history=[],
         initial_plan=None,
         plan_steps=[],
+        analysis_spec=None,
         sql_query="",
         sql_risk=None,
         sql_risk_history=[],

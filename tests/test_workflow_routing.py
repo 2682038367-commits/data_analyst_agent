@@ -69,6 +69,29 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(state["attempted_actions"], nodes)
         self.assertEqual([item["action"] for item in state["sql_history"]], ["generate_sql", "execute_sql"])
 
+    def test_generated_sql_cleans_stray_backspace_before_first_execution(self):
+        state, nodes = self._run(
+            {"task_type": "lookup", "complexity": 1},
+            sql="```sql\nWITH yearly AS (SELECT '上海' AS 城市, 55 AS GMV)\nSELECT\n  \x08城市, GMV FROM yearly;\n```",
+            question="上海的 GMV 是多少？",
+        )
+        self.assertEqual(state["query_result"], [{"城市": "上海", "GMV": 55}])
+        self.assertNotIn("\x08", state["sql_query"])
+        self.assertNotIn("repair_sql", nodes)
+
+    def test_sql_cleanup_preserves_quoted_text_identifiers_and_comments(self):
+        with patch.object(graph.config, "DB_BACKEND", "sqlite"):
+            sql = "SELECT /* ' \x08 */ \x08'a'' \x08b' AS [a \x08b], 1 AS \"a \x08c\""
+            expected = "SELECT /* ' \x08 */  'a'' \x08b' AS [a \x08b], 1 AS \"a \x08c\""
+            self.assertEqual(graph._extract_sql(sql), expected)
+            self.assertEqual(graph._extract_sql("SELECT cit\x08y FROM customers"),
+                             "SELECT cit\x08y FROM customers")
+
+        with patch.object(graph.config, "DB_BACKEND", "mysql"):
+            sql = "SELECT \x08`a \x08b`, 'it\\'s \x08still one value' FROM customers"
+            expected = "SELECT  `a \x08b`, 'it\\'s \x08still one value' FROM customers"
+            self.assertEqual(graph._extract_sql(sql), expected)
+
     def test_unknown_policy_action_fails_closed(self):
         state = dict(default_state("测试问题"))
         state["last_action"] = "unexpected_action"
@@ -198,6 +221,85 @@ class RoutingTests(unittest.TestCase):
         self.assertIn("finalize_error", nodes)
         self.assertEqual(state["result_validation"]["issues"][0]["code"], "all_null_metric")
         self.assertEqual(len(state["validation_history"]), 1)
+
+    def test_monthly_gmv_yoy_aligns_sparse_months_and_computes_signed_rates(self):
+        sql = ("SELECT '2023-01' AS month, 100 AS gmv UNION ALL SELECT '2024-02', 200 "
+               "UNION ALL SELECT '2023-03', 50 UNION ALL SELECT '2024-03', 0 "
+               "UNION ALL SELECT '2023-04', 0 UNION ALL SELECT '2024-04', 10 "
+               "UNION ALL SELECT '2023-12', 10 UNION ALL SELECT '2024-12', 50")
+        state, nodes = self._run({"task_type": "comparison", "need_chart": False},
+                                 sql=sql, question="2024年各月GMV同比")
+        rows = state["query_result"]
+        self.assertEqual(len(rows), 12)
+        self.assertEqual(state["analysis_spec"]["calendar"]["missing_policy"], "keep_month_and_null")
+        self.assertEqual(state["analysis_spec"]["time_range"], {"start": "2023-01-01", "end_exclusive": "2025-01-01"})
+        self.assertEqual(state["monthly_yoy_source_rows"], 8)
+        self.assertIsNone(rows[0]["2024 年 GMV"])
+        self.assertEqual(rows[0]["2023 年同期 GMV"], 100)
+        self.assertIsNone(rows[0]["同比变化率（%）"])
+        self.assertEqual(rows[1]["比较状态"], "上年同期无可用记录")
+        self.assertEqual(rows[2]["同比变化率（%）"], -100.0)
+        self.assertIsNone(rows[3]["同比变化率（%）"])
+        self.assertEqual(rows[3]["比较状态"], "上年同期 GMV 为零")
+        self.assertEqual(rows[11]["同比变化率（%）"], 400.0)
+        self.assertIn("2 个月可比较", state["answer"])
+        self.assertIn("2024-12（+400.00%）", state["answer"])
+        self.assertIn("2024-02（上年同期无可用记录）", state["answer"])
+        self.assertIn("review_sql", nodes)
+        self.assertNotIn("repair_sql", nodes)
+
+    def test_top_n_spec_reaches_generator_reviewer_and_result_check(self):
+        prompt_calls = []
+
+        class Model:
+            def invoke(self, messages):
+                system, prompt = (message.content for message in messages)
+                prompt_calls.append((system, prompt))
+                if "工作流 Planner" in system:
+                    return SimpleNamespace(content='{"task_type":"comparison","need_chart":false}')
+                if "SQL 专家" in system:
+                    return SimpleNamespace(content=(
+                        "SELECT substr(a.order_date, 1, 7) AS month, a.order_id FROM orders a "
+                        "JOIN orders b ON a.order_id = b.order_id"
+                    ))
+                if "SQL 审查员" in system:
+                    return SimpleNamespace(content='{"approved":true,"issues":[]}')
+                if "执行结果的质检员" in system:
+                    return SimpleNamespace(content='{"ok":true,"issues":[]}')
+                return SimpleNamespace(content="按月返回订单。")
+
+        def connection():
+            conn = sqlite3.connect(":memory:")
+            conn.row_factory = sqlite3.Row
+            conn.execute("CREATE TABLE orders (order_id INTEGER PRIMARY KEY, order_date TEXT)")
+            conn.executemany("INSERT INTO orders VALUES (?, ?)", [(1, "2024-05-01"), (2, "2024-09-01")])
+            return conn
+
+        with (patch.object(graph, "_graph", None),
+              patch.object(graph, "get_connection", side_effect=connection),
+              patch.object(graph, "resolve_question_semantics", return_value={}),
+              patch.object(graph, "_get_llm", return_value=Model())):
+            state, steps = graph.run_agent("2024年每月 Top 3 订单明细")
+
+        contract = '"ranking": {"limit": 3, "scope": "per_group", "order": "desc"}'
+        for stage in ("SQL 专家", "SQL 审查员", "执行结果的质检员"):
+            prompt = next(prompt for system, prompt in prompt_calls if stage in system)
+            self.assertIn(contract, prompt)
+        self.assertEqual(state["analysis_spec"], state["sql_history"][0]["analysis_spec"])
+        self.assertTrue(state["result_validation"]["ok"])
+        self.assertNotIn("repair_sql", steps)
+
+    def test_monthly_gmv_yoy_passes_strong_validation_without_any_baseline(self):
+        sql = ("WITH a AS (SELECT * FROM orders), b AS (SELECT * FROM orders), c AS (SELECT * FROM orders) "
+               "SELECT '2024-03' AS month, 30 AS gmv FROM a JOIN b ON a.order_id = b.order_id "
+               "JOIN c ON a.order_id = c.order_id")
+        state, nodes = self._run({"task_type": "trend", "need_chart": False},
+                                 sql=sql, question="2024 年每月 GMV 同比增长率是多少？")
+        self.assertIn("check_results_strict", nodes)
+        self.assertNotIn("repair_sql", nodes)
+        self.assertTrue(state["result_validation"]["ok"])
+        self.assertEqual(state["query_result"][2]["比较状态"], "上年同期无可用记录")
+        self.assertTrue(all(row["同比变化率（%）"] is None for row in state["query_result"]))
 
     def test_missing_ad_spend_stops_before_sql(self):
         state, nodes = self._run({

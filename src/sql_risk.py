@@ -5,7 +5,7 @@ import re
 from typing import Any
 
 USER_COUNT_RE = re.compile(r"用户数|客户数|人数|付费用户|活跃用户|user count|customer count", re.I)
-RATIO_RE = re.compile(r"转化率|完成率|复购率|占比|比例|百分比|比率|conversion|percentage|ratio|\brate\b", re.I)
+RATIO_RE = re.compile(r"转化率|完成率|复购率|占比|比例|百分比|比率|同比|环比|conversion|percentage|ratio|\brate\b", re.I)
 COHORT_RE = re.compile(r"留存|cohort|retention|首购.*(?:回访|复购)|新用户.*(?:回访|复购)", re.I)
 DIAGNOSTIC_RE = re.compile(r"为什么|原因|归因|导致|为何|怎么回事", re.I)
 WINDOW_RE = re.compile(r"\b(?:LAG|LEAD|ROW_NUMBER|RANK|DENSE_RANK)\s*\(|\bOVER\s*\(", re.I)

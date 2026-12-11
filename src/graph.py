@@ -8,6 +8,7 @@ execution still passes deterministic read-only and compilation checks.
 import json
 import re
 from datetime import datetime
+from functools import partial
 from typing import Any, Callable, Dict, List, Tuple
 from zoneinfo import ZoneInfo
 
@@ -19,6 +20,7 @@ from langchain_openai import ChatOpenAI
 from langgraph.graph import END, START, StateGraph
 
 from . import prompts
+from . import config
 from .config import (
     LLM_API_KEY,
     LLM_BASE_URL,
@@ -43,14 +45,22 @@ from .analysis_workflow import (
     normalize_initial_plan,
     snapshot_evidence,
 )
+from .analysis_spec import AnalysisSpec, build_analysis_spec, render_analysis_spec
 from .db import get_connection
+from .conversation import ConversationInput
+from .mysql_backend import list_mysql_tables, mysql_table_columns, quote_identifier
+from .llm_runtime import RuntimeLLMSettings
+from .monthly_yoy import (
+    build_monthly_gmv_yoy, monthly_gmv_yoy_columns,
+    summarize_monthly_gmv_yoy,
+)
 from .result_validator import format_validation_feedback, validate_result, validate_strict_result
 from .sql_risk import score_sql_risk
 from .python_tools import run_python_task, validate_sample_contract
 from .statistics_routing import bind_statistical_request
 from .workflow_planner import normalize_workflow_plan
-from .schema_linking import link_question_to_schema, resolve_question_semantics
-from .semantic.resolver import render_semantic_context
+from .schema_linking import active_semantic_layer, link_question_to_schema, resolve_question_semantics
+from .semantic.resolver import render_semantic_context, resolve_metric_clarification, shared_metric_aliases
 from .state import AgentState, default_state
 from .viz import parse_chart_spec
 
@@ -75,9 +85,15 @@ def _build_http_clients():
     return client, async_client
 
 
-def _get_llm(model: str | None = None) -> Runnable:
-    """优先 GLM；调用异常时以相同消息自动重试 DeepSeek。"""
-    if not LLM_API_KEY and not LLM_FALLBACK_API_KEY:
+def _get_llm(model: str | None = None, *, settings: RuntimeLLMSettings | None = None) -> Runnable:
+    """Build a model from one request's settings, never process-global mutation."""
+    primary_key = settings.api_key if settings is not None else LLM_API_KEY
+    primary_url = settings.base_url if settings is not None else LLM_BASE_URL
+    primary_model = settings.model if settings is not None else LLM_MODEL
+    fallback_key = settings.fallback_api_key if settings is not None else LLM_FALLBACK_API_KEY
+    fallback_url = settings.fallback_base_url if settings is not None else LLM_FALLBACK_BASE_URL
+    fallback_model = settings.fallback_model if settings is not None else LLM_FALLBACK_MODEL
+    if not primary_key and not fallback_key:
         raise RuntimeError(
             f"未配置模型 API Key：请设置 {LLM_KEY_HINT} 或 DEEPSEEK_API_KEY"
         )
@@ -94,27 +110,62 @@ def _get_llm(model: str | None = None) -> Runnable:
             http_socket_options=(),
         )
 
-    if LLM_API_KEY:
-        primary = build_client(LLM_API_KEY, LLM_BASE_URL, model or LLM_MODEL)
-        if LLM_FALLBACK_API_KEY:
+    if primary_key:
+        primary = build_client(primary_key, primary_url, model or primary_model)
+        if fallback_key:
             secondary = build_client(
-                LLM_FALLBACK_API_KEY, LLM_FALLBACK_BASE_URL, LLM_FALLBACK_MODEL
+                fallback_key, fallback_url, fallback_model
             )
             return primary.with_fallbacks([secondary])
         return primary
     return build_client(
-        LLM_FALLBACK_API_KEY, LLM_FALLBACK_BASE_URL,
-        model or LLM_FALLBACK_MODEL,
+        fallback_key, fallback_url, model or fallback_model,
     )
 
 
+_SQL_STRAY_CONTROL = r"[\x00-\x08\x0b\x0e-\x1f\x7f]"
+
+
+def _clean_sql_whitespace(sql: str) -> str:
+    """Replace stray ASCII controls at whitespace boundaries in generated SQL."""
+    if not re.search(_SQL_STRAY_CONTROL, sql):
+        return sql
+
+    mysql = config.DB_BACKEND == "mysql"
+    line_comment = r"--(?=[\x00-\x20\x7f])[^\n]*|#[^\n]*" if mysql else r"--[^\n]*"
+    protected = [line_comment, r"/\*[\s\S]*?(?:\*/|\Z)", r"`(?:``|[^`])*(?:`|\Z)"]
+    if not mysql:
+        protected.append(r"\[[^\]]*(?:\]|\Z)")
+
+    def control_spans(backslash_escapes: bool) -> set[tuple[int, int]]:
+        quoted = []
+        for quote in ("'", '"'):
+            content = f"{quote}{quote}|[^{quote}]"
+            if backslash_escapes:
+                content = rf"\\(?:[\s\S]|\Z)|{quote}{quote}|[^{quote}\\]"
+            quoted.append(f"{quote}(?:{content})*(?:{quote}|\\Z)")
+        pattern = "|".join([*protected, *quoted, f"(?P<control>{_SQL_STRAY_CONTROL}+)"])
+        return {match.span() for match in re.finditer(pattern, sql) if match.lastgroup == "control"}
+
+    spans = control_spans(backslash_escapes=False)
+    if mysql and "\\" in sql:
+        # Only rewrite spans outside quotes in both MySQL escape modes.
+        spans &= control_spans(backslash_escapes=True)
+
+    cleaned = list(sql)
+    for start, end in spans:
+        if start == 0 or end == len(sql) or sql[start - 1] in " \t\r\n\f" or sql[end] in " \t\r\n\f":
+            cleaned[start:end] = [" "] * (end - start)
+    return "".join(cleaned)
+
+
 def _extract_sql(text: str) -> str:
-    """从 LLM 输出中剥离 markdown 代码块与多余分号。"""
+    """Unwrap the model output and normalize SQL whitespace before validation."""
     text = text.strip()
     m = re.search(r"```(?:sql)?\s*(.*?)```", text, re.DOTALL | re.IGNORECASE)
     if m:
         text = m.group(1).strip()
-    return text.rstrip(";").strip()
+    return _clean_sql_whitespace(text).strip().rstrip(";").strip()
 
 
 def _parse_json_object(text: str) -> Any:
@@ -152,6 +203,11 @@ def check_sql_safe(sql: str) -> Tuple[bool, str]:
     for kw in FORBIDDEN_KEYWORDS:
         if re.search(rf"\b{kw}\b", low):
             return False, f"检测到禁用关键字: {kw}"
+    if config.DB_BACKEND == "mysql" and re.search(
+        r"\b(?:into|outfile|dumpfile|load_file|sleep|benchmark|get_lock|release_lock|is_free_lock|for\s+update|lock\s+in\s+share\s+mode)\b",
+        low,
+    ):
+        return False, "MySQL 查询包含不允许的文件、锁或副作用操作"
     return True, ""
 
 
@@ -171,22 +227,74 @@ def compile_check(sql: str) -> Tuple[bool, str]:
 # 节点
 # ---------------------------------------------------------------------------
 
-def plan_workflow(state: AgentState) -> Dict[str, Any]:
+def plan_workflow(state: AgentState, *, llm_settings: RuntimeLLMSettings | None = None) -> Dict[str, Any]:
     """One LLM call decides which nodes are allowed to run."""
-    llm = _get_llm()
+    question = state["question"]
+    conversation = state.get("conversation")
+    system, request = prompts.WORKFLOW_PLAN_SYSTEM, question
+    if conversation is not None and not conversation.get("resume"):
+        system += prompts.CONVERSATION_PLAN_SYSTEM
+        request = json.dumps({"本轮问题": question, "最近一次成功分析": conversation.get("previous")},
+                             ensure_ascii=False)
+    elif conversation is not None:
+        request += "\n用户已确认的指标 ID：" + json.dumps(conversation.get("metric_choices") or {}, ensure_ascii=False)
+
+    llm = _get_llm(settings=llm_settings)
     resp = llm.invoke([
-        SystemMessage(content=prompts.WORKFLOW_PLAN_SYSTEM),
-        HumanMessage(content=state["question"]),
+        SystemMessage(content=system),
+        HumanMessage(content=request),
     ])
     raw = _parse_json_object(resp.content if isinstance(resp.content, str) else str(resp.content))
-    plan = normalize_workflow_plan(raw, question=state["question"], max_depth=MAX_ANALYSIS_DEPTH)
+    updates = _resolve_conversation_turn(state, raw)
+    effective_question = updates.get("question", question)
+    plan = normalize_workflow_plan(raw, question=effective_question, max_depth=MAX_ANALYSIS_DEPTH)
+    if conversation is not None and not updates.get("clarification") and plan["task_type"] != "other":
+        layer = active_semantic_layer()
+        shared_aliases = shared_metric_aliases(effective_question, layer) if layer is not None else set()
+        if shared_aliases:
+            links = resolve_question_semantics(effective_question, semantic_layer=layer)
+            updates["clarification"] = resolve_metric_clarification(
+                links, shared_aliases, updates["metric_choices"],
+            )
     return {
+        **updates,
         "workflow_plan": plan,
         "task_type": plan["task_type"],
         "complexity": plan["complexity"],
         "max_tool_calls": plan["max_tool_calls"],
         "intent": "other" if plan["task_type"] == "other" else "database",
     }
+
+
+def _resolve_conversation_turn(state: AgentState, raw: Any) -> Dict[str, Any]:
+    conversation = state.get("conversation")
+    if conversation is None:
+        return {}
+
+    question = state["question"]
+    previous = conversation.get("previous")
+    if conversation.get("resume"):
+        return {"user_question": conversation.get("user_question") or question,
+                "inherited_from": previous, "metric_choices": dict(conversation.get("metric_choices") or {})}
+
+    data = raw if isinstance(raw, dict) else {}
+    relation = data.get("conversation_relation")
+    resolved = data.get("resolved_question")
+    updates: Dict[str, Any] = {"user_question": question, "metric_choices": {}}
+    if (relation == "followup" and previous and isinstance(resolved, str)
+            and resolved.strip() and resolved.strip() != question.strip() and len(resolved) <= 3000):
+        updates.update(question=resolved.strip(), inherited_from=previous,
+                       metric_choices=dict(previous.get("metric_choices") or {}))
+    elif relation in ("missing_context", "followup"):
+        updates["clarification"] = {
+            "question": "请补充本轮要分析的指标、时间或具体结果，我需要这些信息来确定查询条件。",
+            "options": [],
+        }
+    return updates
+
+
+def ask_clarification(state: AgentState) -> Dict[str, Any]:
+    return {"answer": state["clarification"]["question"]}
 
 
 def check_tool_inputs(state: AgentState) -> Dict[str, Any]:
@@ -198,25 +306,29 @@ def check_tool_inputs(state: AgentState) -> Dict[str, Any]:
                                                    "reason": check["reason"]}}
     conn = get_connection()
     try:
-        names = [row[0] for row in conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
-        )]
+        names = (list_mysql_tables(conn) if config.DB_BACKEND == "mysql" else
+                 [row[0] for row in conn.execute(
+                     "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+                 )])
         tables = []
         for name in names:
-            quoted = name.replace('"', '""')
             columns = []
-            for row in conn.execute(f'PRAGMA table_info("{quoted}")'):
-                declared = str(row[2] or "").upper()
+            quoted = name.replace('"', '""')
+            rows = (mysql_table_columns(conn, name) if config.DB_BACKEND == "mysql" else
+                    conn.execute(f'PRAGMA table_info("{quoted}")'))
+            for row in rows:
+                column_name = row["COLUMN_NAME"] if config.DB_BACKEND == "mysql" else row[1]
+                declared = str((row["COLUMN_TYPE"] if config.DB_BACKEND == "mysql" else row[2]) or "").upper()
                 kind = ("number" if any(token in declared for token in ("INT", "REAL", "NUM", "DEC", "FLOAT", "DOUBLE"))
-                        else "text" if any(token in declared for token in ("TEXT", "CHAR", "CLOB")) else "other")
-                columns.append({"name": row[1], "qualified_name": f"{name}.{row[1]}",
+                        else "text" if any(token in declared for token in ("TEXT", "CHAR", "CLOB", "ENUM", "SET")) else "other")
+                columns.append({"name": column_name, "qualified_name": f"{name}.{column_name}",
                                 "type": declared, "kind": kind})
             tables.append({"name": name, "columns": columns})
     finally:
         conn.close()
     plan = dict(state["workflow_plan"])
     check = bind_statistical_request(state["question"], {"tables": tables}, task,
-                                     plan.get("stat_variables"))
+                                     plan.get("stat_variables"), metric_choices=state.get("metric_choices"))
     updates = {"tool_check": check}
     if check["ok"]:
         plan["python_task"] = check["task"]
@@ -238,6 +350,16 @@ def compact_schema() -> str:
     """Read small DDL metadata for the fast path, without catalog linking/search."""
     conn = get_connection()
     try:
+        if config.DB_BACKEND == "mysql":
+            lines = []
+            for table in list_mysql_tables(conn):
+                columns = mysql_table_columns(conn, table)
+                fields = ", ".join(
+                    f"{quote_identifier(str(row['COLUMN_NAME']))} {row['COLUMN_TYPE']}"
+                    for row in columns
+                )
+                lines.append(f"CREATE TABLE {quote_identifier(table)} ({fields});")
+            return "\n".join(lines)
         rows = conn.execute(
             "SELECT name, sql FROM sqlite_master WHERE type='table' "
             "AND name NOT LIKE 'sqlite_%' ORDER BY name"
@@ -252,7 +374,7 @@ def _semantic_for_state(state: AgentState) -> tuple[Dict[str, Any], str]:
     if links is None:
         links = state.get("semantic_links")
     if links is None:
-        links = resolve_question_semantics(active_question(state))
+        links = resolve_question_semantics(active_question(state), metric_choices=state.get("metric_choices"))
     return links, render_semantic_context(links)
 
 
@@ -266,6 +388,32 @@ def _statistical_sql_context(state: AgentState) -> str:
     )
 
 
+def _analysis_spec(state: AgentState, semantic_links: Dict[str, Any] | None = None) -> AnalysisSpec:
+    question = active_question(state)
+    existing = state.get("analysis_spec")
+    if existing is not None and existing["question"] == question:
+        return existing
+    return build_analysis_spec(question, semantic_links)
+
+
+def _sql_query_context(state: AgentState, semantic_context: str, spec: AnalysisSpec) -> str:
+    context = prompts.SQL_QUERY_CONTEXT_TEMPLATE.format(
+        dialect="MySQL 8+" if config.DB_BACKEND == "mysql" else "SQLite",
+        schema=state.get("schema") or compact_schema(),
+        semantic_context=semantic_context,
+        original_question=state["question"],
+        initial_plan=json.dumps(state.get("initial_plan") or {}, ensure_ascii=False),
+        python_task_context=_statistical_sql_context(state),
+        question=spec["question"],
+    )
+    context += "\n本轮结构化分析计划：\n" + render_analysis_spec(spec) + "\n"
+    inherited = state.get("inherited_from")
+    if inherited:
+        context += ("\n上一轮查询引用（仅用于核对继承的时间、指标与过滤条件，本轮明示条件优先）：\n"
+                    f"{inherited['sql']}\n")
+    return context
+
+
 def lookup_metric(state: AgentState) -> Dict[str, Any]:
     """Expose governed metrics already resolved from the active semantic config."""
     links, context = _semantic_for_state(state)
@@ -276,9 +424,9 @@ def lookup_metric(state: AgentState) -> Dict[str, Any]:
     }
 
 
-def direct_answer(state: AgentState) -> Dict[str, Any]:
+def direct_answer(state: AgentState, *, llm_settings: RuntimeLLMSettings | None = None) -> Dict[str, Any]:
     """节点 1b：非数据库问题直接回答。"""
-    llm = _get_llm()
+    llm = _get_llm(settings=llm_settings)
     resp = llm.invoke([
         SystemMessage(content=prompts.DIRECT_ANSWER_SYSTEM),
         HumanMessage(content=state["question"]),
@@ -290,7 +438,8 @@ def direct_answer(state: AgentState) -> Dict[str, Any]:
 def retrieve_schema(state: AgentState) -> Dict[str, Any]:
     """节点 2：构建 Catalog，并把用户问题链接到相关 schema 子图。"""
     _, links, schema = link_question_to_schema(
-        state["question"], expand_neighbors=needs_broad_schema(state["question"])
+        state["question"], expand_neighbors=needs_broad_schema(state["question"]),
+        metric_choices=state.get("metric_choices"),
     )
     return {
         "schema_links": links,
@@ -302,7 +451,7 @@ def retrieve_schema(state: AgentState) -> Dict[str, Any]:
     }
 
 
-def create_analysis_plan(state: AgentState) -> Dict[str, Any]:
+def create_analysis_plan(state: AgentState, *, llm_settings: RuntimeLLMSettings | None = None) -> Dict[str, Any]:
     """查询前分类并规划可执行步骤；解析失败时退化为单步核心查询。"""
     prompt = prompts.INITIAL_PLAN_TEMPLATE.format(
         today=datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat(),
@@ -310,9 +459,11 @@ def create_analysis_plan(state: AgentState) -> Dict[str, Any]:
         schema=state.get("schema", ""),
         max_steps=1,
     )
-    llm = _get_llm()
+    llm = _get_llm(settings=llm_settings)
     resp = llm.invoke([
-        SystemMessage(content=prompts.INITIAL_PLAN_SYSTEM),
+        SystemMessage(content=prompts.INITIAL_PLAN_SYSTEM.replace(
+            "SQLite", "MySQL 8+" if config.DB_BACKEND == "mysql" else "SQLite"
+        )),
         HumanMessage(content=prompt),
     ])
     text = resp.content if isinstance(resp.content, str) else str(resp.content)
@@ -329,7 +480,7 @@ def create_analysis_plan(state: AgentState) -> Dict[str, Any]:
     }
 
 
-def generate_sql(state: AgentState) -> Dict[str, Any]:
+def generate_sql(state: AgentState, *, llm_settings: RuntimeLLMSettings | None = None) -> Dict[str, Any]:
     """节点 3：为核心问题或 Analyzer 追问生成 SQL。"""
     feedback = ""
     if state.get("feedback"):
@@ -337,26 +488,23 @@ def generate_sql(state: AgentState) -> Dict[str, Any]:
             "上一次生成的 SQL 存在以下问题，请针对性修复后重新生成：\n"
             f"{state['feedback']}\n\n"
         )
-    current_question = active_question(state)
     semantic_links, semantic_context = _semantic_for_state(state)
+    spec = _analysis_spec(state, semantic_links)
     prompt = prompts.GENERATE_SQL_TEMPLATE.format(
-        schema=state.get("schema") or compact_schema(),
-        semantic_context=semantic_context,
-        original_question=state["question"],
-        initial_plan=json.dumps(state.get("initial_plan") or {}, ensure_ascii=False),
-        python_task_context=_statistical_sql_context(state),
-        question=current_question,
+        query_context=_sql_query_context(state, semantic_context, spec),
         analysis_context=format_evidence(state.get("analysis_evidence") or []),
         error_feedback=feedback,
     )
-    llm = _get_llm()
+    llm = _get_llm(settings=llm_settings)
     resp = llm.invoke([
-        SystemMessage(content=prompts.GENERATE_SQL_SYSTEM),
+        SystemMessage(content=prompts.GENERATE_SQL_SYSTEM.replace(
+            "SQLite", "MySQL 8+" if config.DB_BACKEND == "mysql" else "SQLite"
+        )),
         HumanMessage(content=prompt),
     ])
     sql = _extract_sql(resp.content if isinstance(resp.content, str) else str(resp.content))
     return {
-        "sql_query": sql, "feedback": None,
+        "sql_query": sql, "feedback": None, "analysis_spec": spec,
         "semantic_links": semantic_links, "semantic_context": semantic_context,
         "tool_calls_used": state.get("tool_calls_used", 0) + 1,
     }
@@ -375,10 +523,9 @@ def assess_sql_risk(state: AgentState) -> Dict[str, Any]:
     })
     return {"sql_risk": report, "sql_risk_history": history}
 
-def review_sql(state: AgentState) -> Dict[str, Any]:
+def review_sql(state: AgentState, *, llm_settings: RuntimeLLMSettings | None = None) -> Dict[str, Any]:
     """节点 4：SQL 审查 = 安全校验 + 编译校验 + 语义审查。"""
     sql = state.get("sql_query", "")
-    current_question = active_question(state)
 
     # 1. 安全校验（确定性）
     ok, reason = check_sql_safe(sql)
@@ -392,11 +539,13 @@ def review_sql(state: AgentState) -> Dict[str, Any]:
         return {"review_issues": [msg], "feedback": msg}
 
     # 3. 语义审查（LLM）：COUNT/DISTINCT、JOIN 膨胀、聚合粒度、时间窗口等
-    _, semantic_context = _semantic_for_state(state)
+    semantic_links, semantic_context = _semantic_for_state(state)
+    spec = _analysis_spec(state, semantic_links)
     issues = _llm_review_sql(
-        current_question, state.get("schema") or compact_schema(), sql,
-        semantic_context=semantic_context,
-        python_task_context=_statistical_sql_context(state),
+        sql,
+        query_context=_sql_query_context(state, semantic_context, spec),
+        prior_queries=format_evidence(state.get("analysis_evidence") or [], row_limit=0),
+        llm_settings=llm_settings,
     )
     if issues:
         feedback = "SQL 语义审查发现问题，请针对性修复：\n" + "\n".join(f"- {i}" for i in issues)
@@ -405,13 +554,11 @@ def review_sql(state: AgentState) -> Dict[str, Any]:
     return {"review_issues": [], "feedback": None}
 
 
-def _llm_review_sql(question: str, schema: str, sql: str, *, semantic_context: str = "",
-                    python_task_context: str = "无") -> List[str]:
+def _llm_review_sql(sql: str, *, query_context: str, prior_queries: str,
+                    llm_settings: RuntimeLLMSettings | None = None) -> List[str]:
     """LLM 语义审查，返回问题列表；解析失败则放行（fail-open）。"""
-    prompt = prompts.REVIEW_TEMPLATE.format(question=question, schema=schema, sql=sql,
-                                            semantic_context=semantic_context,
-                                            python_task_context=python_task_context)
-    llm = _get_llm()
+    prompt = prompts.REVIEW_TEMPLATE.format(query_context=query_context, prior_queries=prior_queries, sql=sql)
+    llm = _get_llm(settings=llm_settings)
     resp = llm.invoke([
         SystemMessage(content=prompts.REVIEW_SYSTEM),
         HumanMessage(content=prompt),
@@ -439,25 +586,46 @@ def execute_sql(state: AgentState) -> Dict[str, Any]:
         cur = conn.execute(sql)
         rows = [dict(r) for r in cur.fetchmany(RESULT_MAX_ROWS + 1)]
         columns = [d[0] for d in cur.description] if cur.description else []
-        return {"query_result": rows, "columns": columns, "feedback": None, "tool_calls_used": state.get("tool_calls_used", 0) + 1}
+        calendar = _analysis_spec(state)["calendar"]
+        source_rows = None
+        if calendar is not None:
+            year = calendar["year"]
+            source_rows = len(rows)
+            try:
+                if source_rows > RESULT_MAX_ROWS:
+                    raise ValueError("月度汇总结果已截断，请先按自然月聚合")
+                rows = build_monthly_gmv_yoy(year, rows, columns)
+            except ValueError as exc:
+                return {"query_result": None, "columns": None, "monthly_yoy_source_rows": None,
+                        "feedback": f"月度同比取数不符合要求：{exc}",
+                        "tool_calls_used": state.get("tool_calls_used", 0) + 1}
+            columns = monthly_gmv_yoy_columns(year)
+        return {"query_result": rows, "columns": columns, "feedback": None,
+                "monthly_yoy_source_rows": source_rows, "tool_calls_used": state.get("tool_calls_used", 0) + 1}
     except Exception as exc:  # noqa: BLE001
         return {"query_result": None, "columns": None, "feedback": f"SQL 执行报错：{exc}", "tool_calls_used": state.get("tool_calls_used", 0) + 1}
     finally:
         conn.close()
 
 
-def _check_results(state: AgentState, *, strict: bool = False) -> Dict[str, Any]:
+def _check_results(state: AgentState, *, strict: bool = False,
+                   llm_settings: RuntimeLLMSettings | None = None) -> Dict[str, Any]:
     """节点 6：确定性规则检查 + LLM 业务语义复核。"""
     rows = state.get("query_result") or []
     columns = state.get("columns") or []
     current_question = active_question(state)
+    spec = _analysis_spec(state)
+    calendar_comparison = state.get("monthly_yoy_source_rows") is not None
 
     # 第一层：范围、重复、加总等高置信度规则，异常直接回溯 SQL。
     report = validate_result(
-        rows, columns, question=current_question, max_rows=RESULT_MAX_ROWS
+        rows, columns, question=current_question, max_rows=RESULT_MAX_ROWS, analysis_spec=spec,
     )
     if strict:
-        report = validate_strict_result(rows, columns, report)
+        report = validate_strict_result(
+            rows, columns, report,
+            allow_all_null=columns[1:4] if calendar_comparison else (),
+        )
     else:
         report = {**report, "validation_level": "standard"}
     report["risk_score"] = (state.get("sql_risk") or {}).get("score", 0)
@@ -489,12 +657,15 @@ def _check_results(state: AgentState, *, strict: bool = False) -> Dict[str, Any]
     # Statistical SQL returns input samples, not the final statistical answer.
     # Let the whitelisted Python tool check sample adequacy and calculate the test;
     # an LLM result critic tends to mistake missing SQL p-values for a bad query.
-    if (state.get("workflow_plan") or {}).get("python_task") in prompts.PYTHON_SQL_CONTRACTS:
+    # The SQL Reviewer checks the source period and metric. For the normalized
+    # calendar, missing comparison periods are data limitations, not SQL errors.
+    if calendar_comparison or (state.get("workflow_plan") or {}).get("python_task") in prompts.PYTHON_SQL_CONTRACTS:
         return {"result_validation": report, "review_issues": [], "feedback": None}
 
     # 第二层：粒度、时间窗口、业务量级等需要上下文的异常由 LLM 复核。
     prompt = prompts.CHECK_RESULT_TEMPLATE.format(
         question=current_question,
+        analysis_spec=render_analysis_spec(spec),
         python_task_context=_statistical_sql_context(state),
         sql=state.get("sql_query", ""),
         columns=", ".join(columns),
@@ -502,7 +673,7 @@ def _check_results(state: AgentState, *, strict: bool = False) -> Dict[str, Any]
         sample=_format_rows(rows, 30),
         deterministic_report=json.dumps(report, ensure_ascii=False),
     )
-    llm = _get_llm()
+    llm = _get_llm(settings=llm_settings)
     resp = llm.invoke([
         SystemMessage(content=prompts.CHECK_RESULT_SYSTEM + (prompts.STRICT_RESULT_SYSTEM if strict else "")),
         HumanMessage(content=prompt),
@@ -537,12 +708,12 @@ def _check_results(state: AgentState, *, strict: bool = False) -> Dict[str, Any]
     return {"result_validation": report, "review_issues": [], "feedback": None}
 
 
-def check_results(state: AgentState) -> Dict[str, Any]:
-    return _check_results(state)
+def check_results(state: AgentState, *, llm_settings: RuntimeLLMSettings | None = None) -> Dict[str, Any]:
+    return _check_results(state, llm_settings=llm_settings)
 
 
-def check_results_strict(state: AgentState) -> Dict[str, Any]:
-    return _check_results(state, strict=True)
+def check_results_strict(state: AgentState, *, llm_settings: RuntimeLLMSettings | None = None) -> Dict[str, Any]:
+    return _check_results(state, strict=True, llm_settings=llm_settings)
 
 def repair_sql(state: AgentState) -> Dict[str, Any]:
     """当前查询失败后计数并回退到 SQL 生成。"""
@@ -566,7 +737,7 @@ def observe_result(state: AgentState) -> Dict[str, Any]:
     }
 
 
-def plan_analysis(state: AgentState) -> Dict[str, Any]:
+def plan_analysis(state: AgentState, *, llm_settings: RuntimeLLMSettings | None = None) -> Dict[str, Any]:
     """Analyzer 只提出下一问；是否执行由后续 Policy 决定。"""
     depth = state.get("analysis_depth", 0)
     current_question = active_question(state)
@@ -590,7 +761,7 @@ def plan_analysis(state: AgentState) -> Dict[str, Any]:
             current_observation=json.dumps(state.get("current_observation") or {}, ensure_ascii=False),
             evidence=format_evidence(evidence),
         )
-        llm = _get_llm()
+        llm = _get_llm(settings=llm_settings)
         resp = llm.invoke([
             SystemMessage(content=prompts.ANALYSIS_PLANNER_SYSTEM),
             HumanMessage(content=prompt),
@@ -633,7 +804,7 @@ def prepare_followup(state: AgentState) -> Dict[str, Any]:
     ):
         return {"feedback": "Policy 拒绝无效或重复的下钻问题"}
     link_question = f"{state['question']}\n{followup}"
-    _, schema_links, linked_schema = link_question_to_schema(link_question)
+    _, schema_links, linked_schema = link_question_to_schema(link_question, metric_choices=state.get("metric_choices"))
     history = list(state.get("schema_link_history") or [])
     history.append(schema_links)
     steps.append({
@@ -645,6 +816,7 @@ def prepare_followup(state: AgentState) -> Dict[str, Any]:
     return {
         "plan_steps": steps,
         "analysis_plan": None,
+        "analysis_spec": None,
         "followup_question": followup,
         "schema": linked_schema,
         "tables": schema_links["tables"],
@@ -659,6 +831,7 @@ def prepare_followup(state: AgentState) -> Dict[str, Any]:
         "sql_query": "",
         "query_result": None,
         "columns": None,
+        "monthly_yoy_source_rows": None,
         "result_validation": None,
         "current_observation": None,
     }
@@ -694,10 +867,10 @@ def abandon_followup(state: AgentState) -> Dict[str, Any]:
     }
 
 
-def attribute(state: AgentState) -> Dict[str, Any]:
+def attribute(state: AgentState, *, llm_settings: RuntimeLLMSettings | None = None) -> Dict[str, Any]:
     """L3: extract only evidence-backed drivers before the final summary."""
     evidence = state.get("analysis_evidence") or []
-    llm = _get_llm()
+    llm = _get_llm(settings=llm_settings)
     resp = llm.invoke([
         SystemMessage(content=prompts.ATTRIBUTION_SYSTEM),
         HumanMessage(content=(
@@ -710,7 +883,7 @@ def attribute(state: AgentState) -> Dict[str, Any]:
                "limitations": ["归因阶段未返回有效结构化结果"]}
     return {"attribution": raw}
 
-def analyze(state: AgentState) -> Dict[str, Any]:
+def analyze(state: AgentState, *, llm_settings: RuntimeLLMSettings | None = None) -> Dict[str, Any]:
     """基于完整 SQL 证据链做归因总结。"""
     evidence = list(state.get("analysis_evidence") or [])
     if not evidence and state.get("query_result") is not None:
@@ -721,6 +894,9 @@ def analyze(state: AgentState) -> Dict[str, Any]:
             columns=state.get("columns"),
             depth=state.get("analysis_depth", 0),
         ))
+    if state.get("monthly_yoy_source_rows") is not None:
+        return {"analysis": summarize_monthly_gmv_yoy(state["query_result"]),
+                "analysis_evidence": evidence}
     prompt = prompts.ANALYZE_TEMPLATE.format(
         question=state["question"],
         initial_plan=json.dumps(
@@ -730,7 +906,7 @@ def analyze(state: AgentState) -> Dict[str, Any]:
         analysis_trace=json.dumps(state.get("analysis_trace") or [], ensure_ascii=False),
         evidence=format_evidence(evidence, row_limit=50) + "\n归因校验：" + json.dumps(state.get("attribution") or {}, ensure_ascii=False) + "\nPython统计结果：" + json.dumps(state.get("python_insights") or {}, ensure_ascii=False),
     )
-    llm = _get_llm()
+    llm = _get_llm(settings=llm_settings)
     resp = llm.invoke([
         SystemMessage(content=prompts.ANALYZE_SYSTEM),
         HumanMessage(content=prompt),
@@ -757,13 +933,13 @@ def python_analysis(state: AgentState) -> Dict[str, Any]:
     return updates
 
 
-def answer_simple(state: AgentState) -> Dict[str, Any]:
+def answer_simple(state: AgentState, *, llm_settings: RuntimeLLMSettings | None = None) -> Dict[str, Any]:
     """Answer a single query directly, without an analysis-planning loop."""
     rows = state.get("query_result") or []
     if not rows:
         answer = "查询没有返回数据；请检查时间范围和筛选条件。"
     else:
-        llm = _get_llm()
+        llm = _get_llm(settings=llm_settings)
         resp = llm.invoke([
             SystemMessage(content="根据 SQL 查询结果简洁回答用户。只能引用结果中的数值，不得编造原因。"),
             HumanMessage(content=f"问题：{state['question']}；结果：{_format_rows(rows)}"),
@@ -771,7 +947,7 @@ def answer_simple(state: AgentState) -> Dict[str, Any]:
         answer = resp.content if isinstance(resp.content, str) else str(resp.content)
     return {"analysis": answer, "answer": answer}
 
-def decide_chart(state: AgentState) -> Dict[str, Any]:
+def decide_chart(state: AgentState, *, llm_settings: RuntimeLLMSettings | None = None) -> Dict[str, Any]:
     """节点 9：可视化决策。"""
     rows = state.get("query_result") or []
     columns = state.get("columns") or []
@@ -789,7 +965,7 @@ def decide_chart(state: AgentState) -> Dict[str, Any]:
         columns=", ".join(columns),
         sample=sample,
     )
-    llm = _get_llm()
+    llm = _get_llm(settings=llm_settings)
     resp = llm.invoke([
         SystemMessage(content=prompts.CHART_SYSTEM),
         HumanMessage(content=prompt),
@@ -822,7 +998,7 @@ def action_budget(state: AgentState) -> int:
 
 
 def route_after_planner(state: AgentState) -> str:
-    return state["workflow_plan"]["next_action"]
+    return "ask_clarification" if state.get("clarification") else state["workflow_plan"]["next_action"]
 
 
 def route_after_tool_check(state: AgentState) -> str:
@@ -859,7 +1035,7 @@ def route_after_execute(state: AgentState) -> str:
     risk = state.get("sql_risk") or {}
     if risk.get("strong_validation"):
         return "check_results_strict"
-    if plan["complexity"] >= 2 or risk.get("requires_llm_review"):
+    if plan["complexity"] >= 2 or risk.get("requires_llm_review") or (state.get("analysis_spec") or {}).get("ranking"):
         return "check_results"
     return route_after_check(state)
 
@@ -986,6 +1162,7 @@ POLICY_RESOLVERS = {
     "decide_chart": route_after_chart,
     "direct_answer": lambda state: "end",
     "answer_python_unavailable": lambda state: "end",
+    "ask_clarification": lambda state: "end",
     "finalize": lambda state: "end",
     "finalize_error": lambda state: "end",
 }
@@ -1075,6 +1252,9 @@ def tracked_action(name: str, handler):
                 "message": str(update["feedback"]),
                 "analysis_depth": state.get("analysis_depth", 0),
             }
+            if name == "review_sql":
+                failure["sql"] = state.get("sql_query", "")
+                failure["retry"] = state.get("retry_count", 0)
             result_failures = [*(state.get("previous_failures") or []), failure]
         else:
             result_failures = list(state.get("previous_failures") or [])
@@ -1091,21 +1271,34 @@ def tracked_action(name: str, handler):
                 "question": active_question(state),
                 "sql": update.get("sql_query", state.get("sql_query", "")),
                 "analysis_depth": state.get("analysis_depth", 0),
+                "retry": state.get("retry_count", 0),
                 "feedback": update.get("feedback"),
             }
+            if name == "generate_sql" and update.get("analysis_spec") is not None:
+                sql_event["analysis_spec"] = update["analysis_spec"]
             if name == "execute_sql":
                 rows = update.get("query_result")
                 sql_event["row_count"] = len(rows) if rows is not None else None
+                if update.get("monthly_yoy_source_rows") is not None:
+                    sql_event["source_row_count"] = update["monthly_yoy_source_rows"]
             result["sql_history"] = [*(state.get("sql_history") or []), sql_event]
         return result
     return invoke
 
-def build_graph():
+PERSONAL_LLM_ACTIONS = {
+    "plan_workflow", "direct_answer", "create_analysis_plan", "generate_sql",
+    "review_sql", "check_results", "check_results_strict", "plan_analysis",
+    "attribute", "analyze", "answer_simple", "decide_chart",
+}
+
+
+def build_graph(llm_settings: RuntimeLLMSettings | None = None):
     g = StateGraph(AgentState)
     handlers = {
         "plan_workflow": plan_workflow,
         "check_tool_inputs": check_tool_inputs,
         "answer_python_unavailable": answer_python_unavailable,
+        "ask_clarification": ask_clarification,
         "direct_answer": direct_answer,
         "retrieve_schema": retrieve_schema,
         "lookup_metric": lookup_metric,
@@ -1130,6 +1323,8 @@ def build_graph():
         "finalize_error": finalize_error,
     }
     for name, handler in handlers.items():
+        if llm_settings is not None and name in PERSONAL_LLM_ACTIONS:
+            handler = partial(handler, llm_settings=llm_settings)
         g.add_node(name, tracked_action(name, handler))
     g.add_node("policy", policy)
     g.add_edge(START, "plan_workflow")
@@ -1148,16 +1343,27 @@ _graph = None
 def run_agent(
     question: str,
     on_progress: Callable[[str, AgentState], None] | None = None,
+    *,
+    llm_settings: RuntimeLLMSettings | None = None,
+    conversation: ConversationInput | None = None,
 ) -> Tuple[AgentState, List[str]]:
     """执行工作流；可选回调在每个节点更新后收到状态快照。"""
     global _graph
-    if _graph is None:
-        _graph = build_graph()
+    if llm_settings is None:
+        if _graph is None:
+            _graph = build_graph()
+        active_graph = _graph
+    else:
+        # Each personal graph captures only its owner's immutable credentials;
+        # never cache it globally or place credentials in AgentState.
+        active_graph = build_graph(llm_settings)
 
     initial = default_state(question)
+    if conversation is not None:
+        initial["conversation"] = conversation
     state = dict(initial)
     steps: List[str] = []
-    for chunk in _graph.stream(
+    for chunk in active_graph.stream(
         initial,
         stream_mode="updates",
         config={"recursion_limit": 60 + (MAX_ANALYSIS_DEPTH + 1) * (MAX_RETRIES + 12) * 2},

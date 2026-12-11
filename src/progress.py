@@ -49,6 +49,8 @@ def summarize_progress(node: str, state: Mapping[str, Any]) -> str | None:
     if node == "execute_sql":
         if state.get("feedback"):
             return "⚠️ SQL 执行未通过：" + _brief(state["feedback"])
+        if state.get("monthly_yoy_source_rows") is not None:
+            return f"🗄️ SQL 取回 {state['monthly_yoy_source_rows']} 条月度汇总，已对齐为 12 个月。"
         return f"🗄️ SQL 已执行，返回 {len(state.get('query_result') or [])} 行。"
     if node in {"check_results", "check_results_strict"}:
         return "⚠️ 结果合理性检查发现异常，准备修正。" if state.get("feedback") else "✅ 结果合理性检查通过。"

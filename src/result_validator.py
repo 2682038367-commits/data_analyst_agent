@@ -7,6 +7,8 @@ from collections import Counter
 from numbers import Number
 from typing import Any, Dict, List, Sequence
 
+from .analysis_spec import AnalysisSpec, TOP_N_SHARE_COLUMN_RE, build_analysis_spec, result_group_columns
+
 
 TOTAL_LABELS = {"总计", "合计", "总和", "全部", "整体", "total", "grand total"}
 RETENTION_RE = re.compile(r"留存|retention", re.IGNORECASE)
@@ -30,7 +32,6 @@ NON_ADDITIVE_RE = re.compile(
     r"(^|_)id$|编号|序号|排名|rank|年份|月份|日期|year|month|date|率|占比|比例|平均|均值|avg|average",
     re.IGNORECASE,
 )
-TOP_N_RE = re.compile(r"(?:前\s*|top\s*|最多\s*)(\d+)\s*(?:名|个|条|项)?", re.IGNORECASE)
 
 
 def _issue(
@@ -87,12 +88,46 @@ def _total_row_indices(rows: Sequence[Dict[str, Any]], columns: Sequence[str]) -
     return indices
 
 
+def _top_n_issue(rows: Sequence[Dict[str, Any]], columns: list[str], spec: AnalysisSpec) -> Dict[str, Any] | None:
+    ranking = spec["ranking"]
+    if not ranking or ranking["scope"] == "unresolved":
+        return None
+
+    limit = ranking["limit"]
+    is_summary = spec["grain"] == "concentration_summary"
+    if ranking["scope"] == "global" and not is_summary:
+        if len(rows) <= limit:
+            return None
+        return _issue("top_n_row_count_mismatch", f"问题要求全局前 {limit} 项，但结果返回 {len(rows)} 行",
+                      observed=len(rows), expected=f"不超过 {limit} 行")
+
+    groups = result_group_columns(spec, columns)
+    if groups is None:
+        return _issue("top_n_missing_group_columns", "Top N 按组计算，结果应保留分组字段",
+                      expected="输出分组列：" + ", ".join(spec["group_by"]))
+    group_limit = 1 if is_summary else limit
+    counts = Counter(tuple(_stable_value(row.get(column)) for column in groups) for row in rows)
+    group, count = counts.most_common(1)[0]
+    label = "、".join(f"{column}={value}" for column, value in zip(groups, group)) or "全局"
+    if is_summary and count > group_limit:
+        return _issue("top_n_summary_grain_mismatch", f"集中度应每组汇总一行，但「{label}」返回 {count} 行",
+                      observed=count, expected="每组一行")
+    if is_summary and not any(TOP_N_SHARE_COLUMN_RE.search(column) for column in columns):
+        return _issue("top_n_missing_concentration", "缺少 Top N 集中度，输出该组前 N 项合计占全组指标总额的比例",
+                      expected="集中度列 top_n_share 或含义明确的别名")
+    if count <= group_limit:
+        return None
+    return _issue("top_n_group_row_count_mismatch", f"问题要求每组前 {limit} 项，但分组「{label}」返回 {count} 行",
+                  observed=count, expected=f"每组不超过 {limit} 行")
+
+
 def validate_result(
     rows: Sequence[Dict[str, Any]] | None,
     columns: Sequence[str] | None,
     *,
     question: str = "",
     max_rows: int = 10_000,
+    analysis_spec: AnalysisSpec | None = None,
 ) -> Dict[str, Any]:
     """返回可序列化报告；``ok=False`` 表示应回溯 SQL。"""
     materialized_rows = list(rows or [])
@@ -114,14 +149,16 @@ def validate_result(
             observed=row_count, expected=f"不超过 {max_rows} 行",
         ))
 
-    top_n = TOP_N_RE.search(question)
-    if top_n and row_count > int(top_n.group(1)):
-        expected_count = int(top_n.group(1))
-        issues.append(_issue(
-            "top_n_row_count_mismatch",
-            f"问题要求前 {expected_count} 项，但结果返回 {row_count} 行",
-            observed=row_count, expected=f"不超过 {expected_count} 行",
-        ))
+    spec = analysis_spec if analysis_spec is not None else build_analysis_spec(question)
+    top_n_issue = _top_n_issue(materialized_rows, materialized_columns, spec)
+    if top_n_issue:
+        issues.append(top_n_issue)
+
+    if spec["calendar"]:
+        year = spec["calendar"]["year"]
+        expected_months = Counter(f"{year}-{month:02d}" for month in range(1, 13))
+        if Counter(row.get("月份") for row in materialized_rows) != expected_months:
+            issues.append(_issue("calendar_month_coverage", f"结果应覆盖 {year} 年的 12 个自然月，每月一行"))
 
     signatures = [
         tuple(_stable_value(row.get(column)) for column in materialized_columns)
@@ -206,13 +243,15 @@ def validate_strict_result(
     rows: Sequence[Dict[str, Any]],
     columns: Sequence[str],
     report: Dict[str, Any],
+    *,
+    allow_all_null: Sequence[str] = (),
 ) -> Dict[str, Any]:
     """Extra high-confidence invariants for high-risk SQL results."""
     issues = list(report.get("issues") or [])
     for column in columns:
         label = column.lower()
         values = [row.get(column) for row in rows]
-        if values and all(value is None for value in values) and re.search(
+        if column not in allow_all_null and values and all(value is None for value in values) and re.search(
             r"金额|销售额|营收|收入|人数|用户数|客户数|订单数|数量|件数|率|占比|gmv|revenue|count|amount|rate|ratio",
             label, re.I,
         ):
